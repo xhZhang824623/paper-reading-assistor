@@ -1,4 +1,5 @@
 // Home: what to do today. Continue reading, review queue, open questions, inbox, then stats.
+import { importByIdentifierModal } from './import.js';
 import { store } from '../state/store.js';
 import { kindBadge } from './knowledge.js';
 import { reviewPrompt } from '../domain/knowledge.js';
@@ -7,6 +8,10 @@ import { $, $$, html, render, relTime, fmtDate } from './dom.js';
 import { dueItems, upcomingItems, openQuestions, applyRecall, formatDuration, sessionDurationMs } from '../domain/review.js';
 import { lastSession } from '../domain/session.js';
 import { countByDay, heatmap, dayKey, weekSummary } from '../domain/stats.js';
+
+store.subscribe(type => {
+  if (type === 'metadata-enriched' && document.body.classList.contains('route-home')) show($('#view'));
+});
 
 function sessionLine(p) {
   const s = lastSession(store.state, p.id);
@@ -34,8 +39,8 @@ export function show(container) {
 
   render(container, html`<div class="page">
     <div class="page-head"><div><h1>今天</h1><p>${dateline} · 本周 ${week.sessions} 次阅读，${week.finished} 篇读完，新增 ${week.knowledge} 条知识</p></div>
-      <div class="page-actions"><button class="btn btn-primary" data-import>＋ 导入 PDF</button></div></div>
-    ${realPapers.length ? '' : html`<div class="card" style="margin-bottom:16px"><h2>从一篇真论文开始</h2><p class="muted">把 PDF 拖进窗口或点击「导入 PDF」。导入后可以直接在 PDF 上划词翻译、解释、提问和高亮。${s.papers.some(p => p.demo) ? '想先试试流程，可以打开左侧的教学示例。' : ''}</p>
+      <div class="page-actions"><button class="btn" data-identifier>arXiv / DOI 导入</button><button class="btn btn-primary" data-import>＋ 导入 PDF</button></div></div>
+    ${realPapers.length ? '' : html`<div class="card" style="margin-bottom:16px"><h2>从一篇真论文开始</h2><p class="muted">拖入 PDF，或粘贴 arXiv 链接、编号或 DOI。导入后可以直接在 PDF 上划词翻译、解释、提问和高亮。${s.papers.some(p => p.demo) ? '想先试试流程，可以打开左侧的教学示例。' : ''}</p>
       ${s.settings.ai.enabled ? '' : html`<p class="muted" style="margin-top:6px">AI 还没有配置：到 <a href="#/settings">设置</a> 填入 API Key 后，翻译和解释才会真正调用模型。</p>`}</div>`}
     <div class="grid-2">
       <section class="card">
@@ -67,6 +72,7 @@ export function show(container) {
   container.onclick = e => {
     const b = e.target.closest('button');
     if (!b) return;
+    if (b.hasAttribute('data-identifier')) importByIdentifierModal(() => show(container));
     if (b.dataset.import !== undefined) $('#fileInput').click();
     if (b.dataset.open) location.hash = '#/read/' + b.dataset.open;
     if (b.dataset.review) location.hash = '#/review/' + b.dataset.review;

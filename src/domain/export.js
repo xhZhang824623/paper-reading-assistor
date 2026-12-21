@@ -9,7 +9,8 @@ const fmt = iso => iso ? new Date(iso).toLocaleString('zh-CN', { hour12: false }
 
 export function paperHeader(p) {
   const bits = [p.authors, p.year, p.venue].filter(Boolean).join(' · ');
-  return `# ${p.title}\n\n${bits ? bits + '\n' : ''}${p.doi ? 'DOI: ' + p.doi + '\n' : ''}${p.url ? '来源: ' + p.url + '\n' : ''}状态: ${PAPER_STATUS[p.status] || p.status}${p.demo ? ' · 教学示例' : ''}\n`;
+  const arxiv = p.arxivId ? `[arXiv:${p.arxivId}](https://arxiv.org/abs/${p.arxivId})\n` : '';
+  return `# ${p.title}\n\n${bits ? bits + '\n' : ''}${p.doi ? 'DOI: ' + p.doi + '\n' : ''}${arxiv}${p.url ? '来源: ' + p.url + '\n' : ''}状态: ${PAPER_STATUS[p.status] || p.status}${p.demo ? ' · 教学示例' : ''}\n`;
 }
 
 export function reviewMarkdown(state, paperId) {
@@ -18,6 +19,7 @@ export function reviewMarkdown(state, paperId) {
   const r = state.reviews[paperId] || { human: { summary: '', takeaways: '', gaps: '' }, ai: null, legacy: null };
   const ev = paperEvidence(state, paperId);
   const lines = [paperHeader(p)];
+  if (p.abstract?.trim()) lines.push('## 论文摘要（Abstract）\n\n> ' + p.abstract.trim().replace(/\r?\n/g, '\n> ') + '\n');
   lines.push('## 论文总结（我写的）\n' + (r.human.summary || '尚未填写') + '\n');
   lines.push('## 我的收获\n' + (r.human.takeaways || '尚未填写') + '\n');
   lines.push('## 还没想清楚的\n' + (r.human.gaps || '尚未填写') + '\n');

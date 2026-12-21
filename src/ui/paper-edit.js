@@ -1,7 +1,9 @@
 // Paper metadata editing and deletion, shared by library and reader.
 import { store } from '../state/store.js';
-import { dbDelete, dbDeletePaperFiles } from '../state/db.js';
+import { dbDeletePaperFiles } from '../state/db.js';
 import { PAPER_STATUS, CATEGORIES } from '../state/schema.js';
+import { normalizeArxivId, normalizeDoi, parseIdentifier, safeURL } from '../domain/metadata.js';
+import { fetchMetadata, findExistingPaperByMeta, updatePaper } from './import.js';
 import { splitTags } from '../state/migrate.js';
 import { $, html, modal, closeModal, confirmDialog, toast } from './dom.js';
 
@@ -9,54 +11,108 @@ export function statusOptions(current) {
   return Object.entries(PAPER_STATUS).map(([v, label]) => html`<option value="${v}" ${v === current ? 'selected' : ''}>${label}</option>`);
 }
 
-function safeURL(url) {
-  try { const u = new URL(url); return ['http:', 'https:'].includes(u.protocol) ? u.href : ''; } catch { return ''; }
-}
-
 export function editPaperModal(paperId, onSaved) {
   const p = store.state.papers.find(x => x.id === paperId);
   if (!p) return;
+  const controller = new AbortController();
+  const before = { ...p };
   const dlg = modal({
-    title: '论文信息',
-    body: html`<form id="paperForm" class="form-grid">
-      <div class="field full"><label>标题</label><input name="title" required value="${p.title}"></div>
-      <div class="field full"><label>作者</label><input name="authors" value="${p.authors}" placeholder="按署名顺序"></div>
-      <div class="field"><label>年份</label><input name="year" value="${p.year}" placeholder="2026"></div>
-      <div class="field"><label>会议 / 期刊</label><input name="venue" value="${p.venue}" placeholder="MICCAI / TMI"></div>
-      <div class="field full"><label>来源链接</label><input name="url" type="url" value="${p.url}" placeholder="https://"></div>
-      <div class="field full"><label>DOI</label><input name="doi" value="${p.doi}" placeholder="10.xxxx/xxxxx"></div>
-      <div class="field"><label>分类</label><select name="category">${CATEGORIES.map(c => html`<option ${c === p.category ? 'selected' : ''}>${c}</option>`)}</select></div>
-      <div class="field"><label>状态</label><select name="status">${statusOptions(p.status)}</select></div>
-      <div class="field full"><label>标签（逗号分隔）</label><input name="tags" value="${p.tags.join(', ')}"></div>
+    title: '论文信息', wide: true,
+    onClose: () => controller.abort(),
+    body: html`<form id="paperForm" class="form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+      <div class="field full"><label for="paper-title">标题</label><input class="input" id="paper-title" name="title" required value="${p.title}"></div>
+      <div class="field"><label for="paper-authors">作者</label><input class="input" id="paper-authors" name="authors" value="${p.authors}" placeholder="按署名顺序"></div>
+      <div class="field"><label for="paper-url">来源链接</label><input class="input" id="paper-url" name="url" type="url" value="${p.url}" placeholder="https://"></div>
+      <div class="field"><label for="paper-year">年份</label><input class="input" id="paper-year" name="year" value="${p.year}" placeholder="2026"></div>
+      <div class="field"><label for="paper-venue">会议 / 期刊</label><input class="input" id="paper-venue" name="venue" value="${p.venue}" placeholder="MICCAI / TMI"></div>
+      <div class="field"><label for="paperDOI">DOI</label><input class="input" id="paperDOI" name="doi" value="${p.doi}" placeholder="10.xxxx/xxxxx"></div>
+      <div class="field"><label for="paperArxiv">arXiv ID</label><input class="input" id="paperArxiv" name="arxivId" value="${p.arxivId}" placeholder="2412.01234v2"></div>
+      <div class="row full" style="margin-bottom:12px">
+        <div><button type="button" class="btn btn-sm" data-complete>按 DOI / arXiv 自动补全信息</button></div>
+        <span class="hint" role="status">可粘贴链接。请核对自动填入的结果后再保存。</span>
+      </div>
+      <div class="field full"><label for="paperAbstract">摘要（Abstract）</label><textarea id="paperAbstract" rows="3" name="abstract">${p.abstract}</textarea></div>
+      <div class="field"><label for="paper-category">分类</label><select id="paper-category" name="category">${CATEGORIES.map(c => html`<option ${c === p.category ? 'selected' : ''}>${c}</option>`)}</select></div>
+      <div class="field"><label for="paper-status">状态</label><select id="paper-status" name="status">${statusOptions(p.status)}</select></div>
+      <div class="field full"><label for="paper-tags">标签（逗号分隔）</label><input class="input" id="paper-tags" name="tags" value="${p.tags.join(', ')}"></div>
       <div class="field full"><label class="checkbox"><input type="checkbox" name="noAI" ${p.noAI ? 'checked' : ''}> 不把这篇论文的内容发送给 AI（审稿稿件、未发表草稿等）</label></div>
-      <div class="modal-actions full"><button type="button" class="btn" data-cancel>取消</button><button class="btn btn-primary">保存</button></div>
+      <div class="modal-actions full" style="position:sticky;bottom:0;background:var(--surface);padding:8px 0;margin:0"><button type="button" class="btn" data-cancel>取消</button><button class="btn btn-primary">保存</button></div>
     </form>`,
   });
   const form = $('#paperForm', dlg);
   form.querySelector('[data-cancel]').onclick = () => closeModal();
+  const f = form.elements;
+  const complete = $('[data-complete]', form);
+  const status = $('[role="status"]', form);
+  const fields = ['title', 'authors', 'year', 'venue', 'url', 'doi', 'arxivId', 'abstract', 'category'];
+  const values = () => Object.fromEntries(fields.map(key => [key, f[key].value.trim()]));
+  let fetched;
+  complete.onclick = async () => {
+    const initial = values();
+    const changed = ['arxivId', 'doi', 'url'].find(key => initial[key] && initial[key] !== (p[key] || ''));
+    const parsed = changed ? parseIdentifier(initial[changed]) : parseIdentifier(initial.doi)
+      || parseIdentifier(initial.arxivId) || parseIdentifier(initial.url) || parseIdentifier(p.fileName) || parseIdentifier(initial.title);
+    if (!parsed) {
+      status.textContent = '请先填写有效的 DOI、arXiv ID 或来源链接。';
+      return;
+    }
+    complete.disabled = true;
+    status.textContent = '正在获取论文信息…';
+    try {
+      const meta = await fetchMetadata(parsed, controller.signal);
+      const current = values();
+      if (['doi', 'arxivId', 'url'].some(k => initial[k] !== current[k])) {
+        status.textContent = '编号或链接已更改，请重新补全。';
+        return;
+      }
+      for (const key of fields) {
+        if (!meta[key] || initial[key] !== current[key]) continue;
+        if (key === 'category' && current[key] !== '未分类') continue;
+        if (key === 'venue' && current.venue && meta.venue === 'arXiv') continue;
+        f[key].value = meta[key];
+      }
+      fetched = meta;
+      status.textContent = '已填入查询结果。核对后点击「保存」，或取消以保留原信息。';
+    } catch (err) {
+      status.textContent = err.name === 'TimeoutError' ? '请求超时，请稍后重试。' : '无法补全。' + err.message;
+    } finally {
+      complete.disabled = false;
+    }
+  };
   form.onsubmit = e => {
     e.preventDefault();
-    const f = form.elements;
-    const doi = f.doi.value.trim().replace(/^https?:\/\/(dx\.)?doi\.org\//i, '').toLowerCase();
-    if (doi && store.state.papers.some(x => x.id !== p.id && x.doi === doi)) { toast('这个 DOI 已有另一条记录，请先核对', { type: 'error' }); return; }
-    const url = f.url.value.trim();
-    if (url && !safeURL(url)) { toast('来源链接需要是 http 或 https', { type: 'error' }); return; }
-    Object.assign(p, {
-      title: f.title.value.trim() || p.title,
-      authors: f.authors.value.trim(),
-      year: f.year.value.trim(),
-      venue: f.venue.value.trim(),
-      url: url ? safeURL(url) : '',
-      doi,
-      category: f.category.value,
+    const data = values();
+    // Keep background updates to fields the user hasn't edited.
+    for (const key of fields) {
+      if (data[key] === String(before[key] || '').trim() && p[key] !== before[key]) data[key] = p[key];
+    }
+    const arxivId = normalizeArxivId(data.arxivId);
+    if (data.arxivId && !arxivId) { status.textContent = '请核对 arXiv ID。'; f.arxivId.focus(); return; }
+    const doi = normalizeDoi(data.doi);
+    if (data.doi && !doi) { status.textContent = '请核对 DOI。'; f.doi.focus(); return; }
+    const dup = findExistingPaperByMeta(store.state.papers, { arxivId, doi }, p.id);
+    if (dup) {
+      status.textContent = `编号与「${dup.title}」重复，请核对。`;
+      (doi && doi === normalizeDoi(dup.doi || dup.url) ? f.doi : f.arxivId).focus();
+      return;
+    }
+    const url = safeURL(data.url);
+    if (data.url && !url) { status.textContent = '来源链接需要是 http 或 https。'; f.url.focus(); return; }
+    const saved = updatePaper(p, {
+      ...data, title: data.title || p.title, doi, arxivId, url,
+      primaryCategory: arxivId && arxivId === fetched?.arxivId ? fetched.primaryCategory : arxivId === p.arxivId ? p.primaryCategory : '',
+      workType: doi && doi === fetched?.doi ? fetched.workType : doi === p.doi ? p.workType : '',
       status: f.status.value,
       tags: splitTags(f.tags.value),
       noAI: f.noAI.checked,
     });
-    const r = store.save();
+    if (!saved) {
+      status.textContent = '保存失败，请检查浏览器存储空间。';
+      return;
+    }
     closeModal();
-    if (r.ok) toast('已保存论文信息', { type: 'ok' });
-    if (onSaved) onSaved(p);
+    toast('已保存论文信息', { type: 'ok' });
+    onSaved?.(p);
   };
 }
 

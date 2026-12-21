@@ -26,11 +26,11 @@ export function decodeXmlEntities(str) {
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
       const cp = parseInt(hex, 16);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : _;
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
     })
     .replace(/&#(\d+);/g, (_, dec) => {
       const cp = parseInt(dec, 10);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : _;
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
     })
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
@@ -47,7 +47,7 @@ export function stripMarkup(str) {
   // Remove leading <jats:title>Abstract</jats:title> or <title>Abstract</title> in Crossref XML.
   s = s.replace(/^\s*<(?:[\w-]+:)?title[^>]*>\s*abstract\s*:?\s*<\/(?:[\w-]+:)?title>\s*/i, '');
   s = s.replace(/<\/(?:[\w-]+:)?(?:p|sec|div|li|br)\s*>/gi, ' ');
-  s = s.replace(/<[^>]+>/g, '');
+  s = s.replace(/<(?:[\w-]+:)?br\s*\/?>/gi, ' ').replace(/<\/?[a-z][^>]*>/gi, '');
   s = decodeXmlEntities(s);
   s = s.replace(/^abstract\s*[:.—\-]\s*/i, '');
   return collapseSpaces(s);
@@ -67,53 +67,36 @@ function stripTrailingPunct(raw) {
 }
 
 function makeArxivResult(rawId, extraDoi = '') {
-  let cleaned = String(rawId || '').trim().replace(/\.pdf$/i, '');
-  // New-style: 2412.01234 or 2412.01234v2 or 0704.0001v1
-  const newMatch = /^(\d{4}\.\d{4,5})(v\d+)?$/i.exec(cleaned);
-  if (newMatch) {
-    const baseId = newMatch[1];
-    const version = newMatch[2] ? newMatch[2].toLowerCase() : '';
-    const id = baseId + version;
-    return {
-      type: 'arxiv',
-      id,
-      baseId,
-      version,
-      ...(extraDoi ? { doi: extraDoi } : {}),
-      url: `https://arxiv.org/abs/${id}`,
-      pdfUrl: `https://arxiv.org/pdf/${id}.pdf`,
-    };
+  const cleaned = String(rawId || '').trim().replace(/\.pdf$/i, '').toLowerCase();
+  const version = cleaned.match(/v[1-9]\d*$/)?.[0] || '';
+  let baseId = cleaned.slice(0, cleaned.length - version.length);
+  if (!/^\d{2}(?:0[1-9]|1[012])\.\d{4,5}$/.test(baseId)) {
+    // An old-style subject suffix (cs.CV/...) is not part of the archive identifier.
+    const old = /^([a-z-]+)(?:\.[a-z-]+)?\/(\d{2}(?:0[1-9]|1[012])\d{3})$/.exec(baseId);
+    if (!old || !OLD_ARXIV_ARCHIVES.has(old[1])) return null;
+    baseId = old[1] + '/' + old[2];
   }
-  // Old-style: cs/0501001, cs.CV/0501001v1, hep-th/9901001v2
-  const oldMatch = /^([a-z]{2,}(?:-[a-z]{2,})?)(?:\.[a-z]{2,}(?:-[a-z]{2,})?)?\/(\d{7})(v\d+)?$/i.exec(cleaned);
-  if (oldMatch) {
-    const archive = oldMatch[1].toLowerCase();
-    if (!OLD_ARXIV_ARCHIVES.has(archive)) return null;
-    const baseId = `${archive}/${oldMatch[2]}`;
-    const version = oldMatch[3] ? oldMatch[3].toLowerCase() : '';
-    const id = baseId + version;
-    return {
-      type: 'arxiv',
-      id,
-      baseId,
-      version,
-      ...(extraDoi ? { doi: extraDoi } : {}),
-      url: `https://arxiv.org/abs/${id}`,
-      pdfUrl: `https://arxiv.org/pdf/${id}.pdf`,
-    };
-  }
-  return null;
+  const id = baseId + version;
+  return {
+    type: 'arxiv', id, baseId, version, ...(extraDoi ? { doi: extraDoi } : {}),
+    url: 'https://arxiv.org/abs/' + id, pdfUrl: 'https://arxiv.org/pdf/' + id + '.pdf',
+  };
 }
 
 export function normalizeDoi(input) {
   if (!input) return '';
   let s = String(input).trim().replace(/^[<"']+|[>"']+$/g, '').trim();
-  try { if (/%2[fF]/i.test(s)) s = decodeURIComponent(s); } catch {}
-  s = s.replace(/^(?:https?:\/\/(?:www\.|dx\.)?doi\.org\/|doi\s*:\s*)/i, '').trim();
-  s = stripTrailingPunct(s);
-  const m = /^(10\.\d{4,9}\/[^\s"<>]+)$/i.exec(s) || /^(10\.\d{4,9}\/\S+)$/i.exec(s);
-  if (!m) return '';
-  return stripTrailingPunct(m[1]).toLowerCase();
+  if (/^https?:\/\//i.test(s)) s = s.replace(/[?#].*$/, '');
+  try { s = decodeURIComponent(s); } catch {}
+  s = stripTrailingPunct(s.replace(/^(?:https?:\/\/(?:www\.|dx\.)?doi\.org\/|doi\s*:\s*)/i, '').trim());
+  return /^10\.\d{4,9}\/[^\s"\\{}]+$/i.test(s) ? s.toLowerCase() : '';
+}
+
+export function safeURL(url) {
+  try {
+    const u = new URL(url);
+    return ['http:', 'https:'].includes(u.protocol) ? u.href : '';
+  } catch { return ''; }
 }
 
 export function normalizeArxivId(input) {
@@ -148,60 +131,23 @@ export function parseIdentifier(input) {
   s = s.replace(/\s+\[[A-Za-z]{2,}(?:-[A-Za-z]+)?(?:\.[A-Za-z-]+)?\]\s*$/, '').trim();
   s = stripTrailingPunct(s);
 
-  // 1. Direct arXiv URLs (arxiv.org / export.arxiv.org / ar5iv.org)
-  const arxivUrlMatch = /^https?:\/\/(?:[\w-]+\.)?(?:arxiv|ar5iv)\.org\/(?:abs|pdf|html|e-print|format)\/([^?#\s]+)/i.exec(s);
-  if (arxivUrlMatch) {
-    let pathId = arxivUrlMatch[1];
-    try { pathId = decodeURIComponent(pathId); } catch {}
-    pathId = stripTrailingPunct(pathId.replace(/\/+$/, '').replace(/\.pdf$/i, ''));
-    const res = makeArxivResult(pathId);
-    if (res) return res;
+  const isUrl = /^https?:\/\//i.test(s);
+  if (isUrl) s = s.replace(/[?#].*$/, '');
+  try { s = decodeURIComponent(s); } catch {}
+  const arxivUrl = /^https?:\/\/(?:[\w-]+\.)?(?:arxiv|ar5iv)\.org\/(?:abs|pdf|html|e-print|format)\/(.+?)\/*$/i.exec(s);
+  if (arxivUrl) return makeArxivResult(arxivUrl[1]);
+  const doi = normalizeDoi(isUrl ? s.match(/\/(10\.\d{4,9}\/.+)$/i)?.[1] : s);
+  if (doi) {
+    const preprint = /^10\.48550\/arxiv\.(.+)$/i.exec(doi);
+    return (preprint && makeArxivResult(preprint[1], doi))
+      || { type: 'doi', id: doi, url: 'https://doi.org/' + doi };
   }
-
-  // 2. Explicit arXiv: prefix (e.g. arXiv:2412.01234v2 or arXiv:cs/0501001)
-  const arxivPrefixMatch = /^arxiv\s*[:/]\s*(?:abs\/|pdf\/)?([^\s?#]+)/i.exec(s);
-  if (arxivPrefixMatch) {
-    const res = makeArxivResult(stripTrailingPunct(arxivPrefixMatch[1]));
-    if (res) return res;
-  }
-
-  // 3. arXiv DataCite DOI (10.48550/arXiv.2412.01234 or https://doi.org/10.48550/arXiv.2412.01234)
-  let decoded = s;
-  try { if (/%[0-9a-fA-F]{2}/.test(decoded)) decoded = decodeURIComponent(decoded); } catch {}
-  const arxivDoiMatch = /^(?:https?:\/\/(?:www\.|dx\.)?doi\.org\/|doi\s*:\s*)?(10\.48550\/arxiv\.([a-z0-9./-]+))$/i.exec(decoded);
-  if (arxivDoiMatch) {
-    const cand = stripTrailingPunct(arxivDoiMatch[2]);
-    const res = makeArxivResult(cand, stripTrailingPunct(arxivDoiMatch[1]).toLowerCase());
-    if (res) return res;
-  }
-
-  // 4. DOI URLs (https://doi.org/10.xxxx/... or publisher URLs containing /10.xxxx/...)
-  if (/^https?:\/\//i.test(s)) {
-    const noQuery = decoded.replace(/[?#].*$/, '');
-    const doiInUrl = /(?:doi\.org\/|\/doi\/(?:abs\/|full\/|pdf\/|epdf\/)?|\/)(10\.\d{4,9}\/[^\s"<>]+)$/i.exec(noQuery);
-    if (doiInUrl) {
-      const doi = normalizeDoi(doiInUrl[1]);
-      if (doi) return { type: 'doi', id: doi, url: `https://doi.org/${doi}` };
-    }
-    return null;
-  }
-
-  // 5. Bare or doi:-prefixed DOI
-  if (/^(?:doi\s*:\s*)?10\.\d{4,9}\//i.test(decoded)) {
-    const doi = normalizeDoi(decoded);
-    if (doi) return { type: 'doi', id: doi, url: `https://doi.org/${doi}` };
-  }
-
-  // 6. Bare arXiv ID (new-style 2412.01234 / 2412.01234v2 or legacy cs/0501001)
-  const bareArxiv = makeArxivResult(s);
-  if (bareArxiv) return bareArxiv;
-
-  return null;
+  return makeArxivResult(s.replace(/^arxiv\s*[:/]\s*(?:abs\/|pdf\/)?/i, ''));
 }
 
 function upgradeArxivUrl(url) {
   if (!url) return '';
-  return String(url).trim().replace(/^http:\/\/((?:export\.)?arxiv\.org\/)/i, 'https://$1');
+  return safeURL(url).replace(/^http:\/\/((?:export\.)?arxiv\.org\/)/i, 'https://$1');
 }
 
 function extractTag(xml, tagName) {
@@ -216,6 +162,7 @@ function extractTag(xml, tagName) {
  */
 export function parseArxivAtom(xmlText) {
   if (!xmlText || typeof xmlText !== 'string') return null;
+  xmlText = xmlText.replace(/<(\/?)atom:/gi, '<$1');
   const entryMatch = /<entry(?:\s[^>]*)?>([\s\S]*?)<\/entry>/i.exec(xmlText);
   if (!entryMatch) return null;
   const entry = entryMatch[1];
@@ -344,9 +291,9 @@ export function parseCrossrefWork(jsonObj) {
   const venue = stripMarkup(rawContainer || rawShort || eventName);
 
   const doi = normalizeDoi(msg.DOI || '');
-  if (!title && !doi) return null;
+  if (!title) return null;
 
-  let url = collapseSpaces(msg.URL || '');
+  let url = safeURL(msg.URL || '');
   if (doi && (!url || /^https?:\/\/(?:dx\.)?doi\.org\//i.test(url))) {
     url = `https://doi.org/${doi}`;
   }
@@ -379,10 +326,11 @@ const SURGICAL_RULES = [
 ];
 
 const MEDICAL_RULES = [
+  [/\bMICCAI\b/i, 3],
   [/\b(?:medical\s+imag\w*|biomedical\s+imag\w*|clinical\s+imag\w*|radiolog\w*|histopatholog\w*|whole[-\s]slide\s+imag\w*)\b/i, 5],
   [/\b(?:computed\s+tomography|magnetic\s+resonance|ultrasound|ultrasonograph\w*|echocardiograph\w*|mammograph\w*|fluoroscop\w*|angiograph\w*|optical\s+coherence\s+tomography)\b/i, 4.5],
   [/\b(?:MRI|fMRI|PET[-\/]CT|DICOM|NIfTI|nnU-?Net)\b/i, 4],
-  [/\bCT\b/, 3.5],
+  [/\bCT\b/i, 3.5],
   [/\b(?:ct\s+(?:scan\w*|imag\w*|volum\w*|angiograph\w*|segment\w*))\b/i, 4],
   [/\b(?:patholog\w*|anatom(?:y|ical)|lesion\w*|tumou?r\w*|organ\s+segmentation|chest\s+x-?ray|x-?ray|fundus|dermoscopy)\b/i, 3.5],
   [/\b(?:u-net|clinical|patient(?:s)?|diagnos(?:is|tic)|liver|cardiac|brain\s+mri|prostate|lung\s+nodule)\b/i, 2],
@@ -390,6 +338,7 @@ const MEDICAL_RULES = [
 ];
 
 const VISION_RULES = [
+  [/\b(?:cs\.CV|CVPR|ICCV|ECCV)\b/i, 3],
   [/\b(?:computer\s+vision|3dgs|3d\s+gaussian\s+splatting|gaussian\s+splatting|nerf|neural\s+radiance\s+field\w*)\b/i, 4.5],
   [/\b(?:object\s+detection|diffusion\s+model\w*|stable\s+diffusion|vision\s+transformer\w*|optical\s+flow|visual\s+slam|structure\s+from\s+motion)\b/i, 4],
   [/\b(?:pose\s+estimation|depth\s+estimation|point\s+cloud\w*|3d\s+reconstruction|scene\s+reconstruction|super[-\s]resolution|image\s+restoration|image\s+generation|video\s+generation|vision[-\s]language)\b/i, 3.5],
@@ -420,14 +369,18 @@ export function suggestCategory({ title = '', abstract = '', venue = '', primary
   scores['医学影像'] += scoreRules(t, MEDICAL_RULES, 2.0) + scoreRules(a, MEDICAL_RULES, 1.0) + scoreRules(v, MEDICAL_RULES, 1.4);
   scores['计算机视觉'] += scoreRules(t, VISION_RULES, 2.0) + scoreRules(a, VISION_RULES, 1.0) + scoreRules(v, VISION_RULES, 1.4);
 
+  if (/手术|机器人|腹腔镜|内窥镜|内镜|力反馈/.test(t + ' ' + a)) scores['手术机器人'] += 7;
+  if (/医学影像|医学图像|超声|磁共振|病理|解剖|分割/.test(t + ' ' + a)) scores['医学影像'] += 6;
+  if (/视觉|目标检测|扩散模型/.test(t + ' ' + a)) scores['计算机视觉'] += 4;
+
   // Venue signals
   if (/\b(?:ICRA|IROS|RA-L|RAL|T-RO|TRO|ISMR|IPCAI|Hamlyn|IJRR|Science\s+Robotics)\b/i.test(v)) {
     scores['手术机器人'] += 5;
   }
-  if (/\b(?:MICCAI|TMI|IEEE\s+Transactions\s+on\s+Medical\s+Imaging|Medical\s+Image\s+Analysis|MedIA|ISBI|IPMI|MIDL|Radiology)\b/i.test(v)) {
+  if (/\bMedIA\b/.test(v) || /\b(?:TMI|IEEE\s+Transactions\s+on\s+Medical\s+Imaging|Medical\s+Image\s+Analysis|ISBI|IPMI|MIDL|Radiology)\b/i.test(v)) {
     scores['医学影像'] += 5.5;
   }
-  if (/\b(?:CVPR|ICCV|ECCV|TPAMI|PAMI|IJCV|BMVC|WACV|SIGGRAPH|3DV)\b/i.test(v)) {
+  if (/\b(?:TPAMI|PAMI|IJCV|BMVC|WACV|SIGGRAPH|3DV)\b/i.test(v)) {
     scores['计算机视觉'] += 5;
   }
 
@@ -488,7 +441,7 @@ function cleanInfoAuthor(raw) {
   return parts.join(', ');
 }
 
-const HEADER_BOILERPLATE_RE = /^(?:arxiv\s*:\s*\d|preprint\b|under\s+review\b|published\s+(?:as|in)\b|accepted\s+(?:to|at|by|for)\b|submitted\s+to\b|to\s+appear\s+in\b|copyright\b|©|\(c\)|all\s+rights\s+reserved|authorized\s+licensed\s+use|downloaded\s+on|digital\s+object\s+identifier|\bdoi\s*:|issn\s*[\d-]|isbn\s*[\d-]|vol(?:ume)?\.?\s*\d|no\.?\s*\d|pp\.?\s*\d|page\s+\d|\d+\s*$|ieee\s+transactions\s+on\b|journal\s+of\b|proceedings\s+of\b|lecture\s+notes\s+in\b|\d{4}\s+ieee(?:\/cvf)?\b|cvpr\s+\d{4}$|iccv\s+\d{4}$|eccv\s+\d{4}$|miccai\s+\d{4}$|neurips\s+\d{4}$|iclr\s+\d{4}$|icml\s+\d{4}$)/i;
+const HEADER_BOILERPLATE_RE = /^(?:arxiv\s*:|https?:\/\/|10\.\d{4,9}\/|preprint\b|under\s+review\b|published\s+(?:as|in)\b|accepted\s+(?:to|at|by|for)\b|submitted\s+to\b|to\s+appear\s+in\b|copyright\b|©|\(c\)|all\s+rights\s+reserved|authorized\s+licensed\s+use|downloaded\s+on|digital\s+object\s+identifier|\bdoi\s*:|issn\s*[\d-]|isbn\s*[\d-]|vol(?:ume)?\.?\s*\d|no\.?\s*\d|pp\.?\s*\d|page\s+\d|\d+\s*$|ieee\s+transactions\s+on\b|journal\s+of\b|proceedings\s+of\b|lecture\s+notes\s+in\b|\d{4}\s+ieee(?:\/cvf)?\b|cvpr\s+\d{4}$|iccv\s+\d{4}$|eccv\s+\d{4}$|miccai\s+\d{4}$|neurips\s+\d{4}$|iclr\s+\d{4}$|icml\s+\d{4}$)/i;
 
 const SECTION_STOP_RE = /^(?:abstract|a\s*b\s*s\s*t\s*r\s*a\s*c\s*t|摘\s*要)(?:$|[\s:.—\-])|^(?:1\.?|I\.?)\s+(?:introduction|引言)\b|^(?:keywords|index\s+terms)\s*[:.—\-]/i;
 
@@ -504,6 +457,8 @@ function groupFirstPageLines(items, pageHeight = 0) {
   }
   const effPageH = pageHeight > 0 ? pageHeight : (maxTy > 0 ? Math.max(792, maxTy + 48) : 792);
 
+  // Simplified text sources can omit coordinates. Keep their supplied order.
+  let nextTop = 0;
   const rawTokens = [];
   const normItems = [];
 
@@ -525,7 +480,8 @@ function groupFirstPageLines(items, pageHeight = 0) {
     } else {
       h = Math.abs(it.height || it.fontSize || it.h) || 10;
       x = typeof it.x === 'number' ? it.x : 0;
-      topY = typeof it.top === 'number' ? it.top : (typeof it.y === 'number' ? it.y : i * (h * 1.35));
+      topY = typeof it.top === 'number' ? it.top : (typeof it.y === 'number' ? it.y : nextTop);
+      nextTop = topY + h * 1.35;
       w = typeof it.width === 'number' ? it.width : (typeof it.w === 'number' ? it.w : 0);
     }
     if (rotated) continue;
@@ -619,14 +575,13 @@ function joinTitleLines(titleLines) {
 function parseAuthorLines(lines) {
   const names = [];
   for (const line of lines) {
-    let raw = line.rawText || line.text;
+    let raw = (line.rawText || line.text).normalize('NFKC');
     // Remove IEEE membership suffixes before splitting on commas
     raw = raw.replace(/,?\s*\b(?:Life\s+|Senior\s+|Graduate\s+Student\s+|Student\s+)?(?:Member|Fellow),?\s*IEEE\b/gi, '');
     // Remove parenthetical ORCIDs or footnotes
     raw = raw.replace(/\([^)]*(?:orcid|http|@|equal|corresponding)[^)]*\)/gi, '');
     // Remove superscript affiliation digits/markers attached to words: "Zhang1,2*" -> "Zhang", "Li1,†" -> "Li"
-    raw = raw.replace(/([A-Za-z\u00C0-\u024F\u4e00-\u9fa5.])(?:\s*[\d*†‡§¶∗]+(?:[,，]\s*[\d*†‡§¶∗]+)*)+(?=\s|[,，;]|$)/g, '$1');
-    raw = raw.replace(/[\d*†‡§¶∗]+/g, ' ');
+    raw = raw.replace(/[\d*†‡§¶∗]+(?:[,，]\s*[\d*†‡§¶∗]+)*/g, ' ');
 
     const chunks = raw.split(/\s{2,}|\s*(?:;|，|,|\band\b|&|·|•)\s*/i);
     for (const chunk of chunks) {
@@ -646,7 +601,7 @@ function parseAuthorLines(lines) {
   return names.join(', ');
 }
 
-function detectVenueFromPage(lines, fullText) {
+function detectVenueFromPage(lines) {
   const venuePatterns = [
     [/\b(CVPR|ICCV|ECCV|MICCAI|ICRA|IROS|NeurIPS|NIPS|ICML|ICLR|AAAI|IJCAI|SIGGRAPH|ISMR|IPCAI|ISBI|IPMI|MIDL|BMVC|WACV)\b/i, m => m[1].toUpperCase() === 'NEURIPS' ? 'NeurIPS' : m[1].toUpperCase()],
     [/\b(IEEE\s+Transactions\s+on\s+Medical\s+Imaging)\b/i, () => 'IEEE Transactions on Medical Imaging'],
@@ -666,48 +621,29 @@ function detectVenueFromPage(lines, fullText) {
     const m = re.exec(headerFooterText);
     if (m) return fmt(m);
   }
-  if (/\barXiv\s*:\s*\d{4}\.\d{4,5}/i.test(fullText)) return 'arXiv';
   return '';
 }
 
+function yearFromArxiv(id) {
+  const match = /^(?:[a-z-]+\/)?(\d{2})\d{2}/i.exec(id || '');
+  return match ? (Number(match[1]) >= 91 ? '19' : '20') + match[1] : '';
+}
+
 function detectYear({ lines, fullText, arxivId, info }) {
-  // 1. Explicit arXiv date stamp: "arXiv:2412.01234v2 [cs.RO] 2 Dec 2024"
-  const stampMatch = /\barXiv\s*:\s*\S+(?:\s+\[[^\]]+\])?\s+\d{1,2}\s+[A-Za-z]{3,9}\s+(19[9]\d|20[0-3]\d)\b/i.exec(fullText);
-  if (stampMatch) return stampMatch[1];
+  const stamp = /\barXiv\s*:\s*\S+(?:\s+\[[^\]]+\])?\s+\d{1,2}\s+[A-Za-z]{3,9}\s+((?:19|20)\d{2})\b/i.exec(fullText);
+  if (stamp) return stamp[1];
 
-  // 2. Header / footer lines (conference banner, copyright, published date) before body citations
-  const headerFooter = [
-    ...lines.slice(0, 6).map(l => l.text),
-    ...lines.slice(-6).map(l => l.text),
-  ].join('\n');
-  const copyrightMatch = /(?:©|\(c\)|copyright|published|accepted|cvpr|iccv|eccv|miccai|icra|iros|neurips|iclr|icml|aaai|ieee|springer|elsevier)[^\n]{0,40}?\b(19[9]\d|20[0-3]\d)\b/i.exec(headerFooter)
-    || /\b(19[9]\d|20[0-3]\d)\b[^\n]{0,40}?(?:ieee|springer|elsevier|acm|all\s+rights\s+reserved|author\(s\))/i.exec(headerFooter);
-  if (copyrightMatch) return copyrightMatch[1];
+  // Registrant numbers in a DOI are not dates (e.g. 10.1999/abc).
+  const withoutDoi = text => text.replace(/\b10\.\d{4,9}\/\S+/g, '');
+  const banner = withoutDoi([...lines.slice(0, 6), ...lines.slice(-6)].map(l => l.text).join('\n'));
+  const copyright = /(?:©|\(c\)|copyright|published|accepted|cvpr|iccv|eccv|miccai|icra|iros|neurips|iclr|icml|aaai|ieee|springer|elsevier)[^\n]{0,40}?\b((?:19|20)\d{2})\b/i.exec(banner)
+    || /\b((?:19|20)\d{2})\b[^\n]{0,40}?(?:ieee|springer|elsevier|acm|all\s+rights\s+reserved|author\(s\))/i.exec(banner);
+  if (copyright) return copyright[1];
+  if (arxivId) return yearFromArxiv(arxivId);
 
-  // 3. Derive year from new-style arXiv ID YYMM.NNNNN (0704.. -> 2007..)
-  const newArxiv = /^(\d{2})(0[1-9]|1[0-2])\.\d{4,5}/.exec(arxivId || '');
-  if (newArxiv) {
-    const yy = parseInt(newArxiv[1], 10);
-    return String(yy >= 91 ? 1900 + yy : 2000 + yy);
-  }
-  const oldArxiv = /^[a-z-]+\/(\d{2})(0[1-9]|1[0-2])\d{3}/i.exec(arxivId || '');
-  if (oldArxiv) {
-    const yy = parseInt(oldArxiv[1], 10);
-    return String(yy >= 91 ? 1900 + yy : 2000 + yy);
-  }
-
-  // 4. Any 4-digit year in header/pre-introduction area or full page text
-  const introIdx = lines.findIndex(l => /^(?:1\.?|I\.?)\s+(?:introduction|引言)\b/i.test(l.text));
-  const preIntroText = (introIdx > 0 ? lines.slice(0, introIdx) : lines.slice(0, 12)).map(l => l.text).join(' ');
-  const preMatch = /\b(19[9]\d|20[0-3]\d)\b/.exec(preIntroText) || /\b(19[9]\d|20[0-3]\d)\b/.exec(fullText);
-  if (preMatch) return preMatch[1];
-
-  // 5. PDF Info CreationDate: "D:20241202175959Z"
-  const cd = info && (info.CreationDate || info.ModDate || '');
-  const cdMatch = /D:\s*(19[9]\d|20[0-3]\d)/.exec(String(cd));
-  if (cdMatch) return cdMatch[1];
-
-  return '';
+  const year = /\b(?:19|20)\d{2}\b/;
+  return banner.match(year)?.[0] || withoutDoi(fullText).match(year)?.[0]
+    || /^(?:D:\s*)?((?:19|20)\d{2})/.exec(info.CreationDate || info.ModDate || '')?.[1] || '';
 }
 
 function extractAbstractFromLines(lines) {
@@ -735,21 +671,15 @@ export function extractLocalPdfMeta({ info = {}, firstPageItems = [], fileName =
   const { lines, fullText, estimatedPageHeight } = groupFirstPageLines(firstPageItems, pageHeight);
 
   // 1. Extract arXiv ID & DOI from full page 1 text (including rotated margin stamps), PDF info, or filename
-  let arxivId = '';
-  const arxivTextMatch = /\barXiv\s*:\s*(\d{4}\.\d{4,5}(?:v\d+)?|[a-z]{2,}(?:-[a-z]{2,})?(?:\.[a-z]{2,})?\/\d{7}(?:v\d+)?)/i.exec(fullText)
-    || /\barXiv\s*:\s*(\d{4}\.\d{4,5}(?:v\d+)?|[a-z]{2,}(?:-[a-z]{2,})?(?:\.[a-z]{2,})?\/\d{7}(?:v\d+)?)/i.exec(`${safeInfo.Title || ''} ${safeInfo.Subject || ''} ${safeInfo.Keywords || ''}`);
-  if (arxivTextMatch) {
-    arxivId = normalizeArxivId('arXiv:' + arxivTextMatch[1]);
-  }
-  if (!arxivId && fileName) {
-    const stem = String(fileName).replace(/^.*[\\/]/, '').replace(/\.pdf$/i, '');
-    const fnArxiv = /^(?:arxiv[-_\s]*)?(\d{4}\.\d{4,5}(?:v\d+)?)(?:$|[-_\s])/i.exec(stem);
-    if (fnArxiv) arxivId = normalizeArxivId(fnArxiv[1]);
-  }
+  const infoText = [safeInfo.Title, safeInfo.Subject, safeInfo.Keywords].join(' ');
+  const stamp = /\barxiv\s*:\s*(\d{4}\.\d{4,5}(?:v\d+)?|[a-z.-]+\/\d{7}(?:v\d+)?)\b/i;
+  const stem = String(fileName).replace(/^.*[\\/]/, '').replace(/\.pdf$/i, '');
+  const fileId = /^(?:arxiv[-_\s]*)?(\d{4}\.\d{4,5}(?:v\d+)?)(?:$|[-_\s])/i.exec(stem);
+  let arxivId = normalizeArxivId(fullText.match(stamp)?.[1] || infoText.match(stamp)?.[1] || fileId?.[1]);
 
   let doi = '';
-  const doiSearchSpace = `${fullText}\n${safeInfo.Subject || ''}\n${safeInfo.Keywords || ''}\n${safeInfo.DOI || ''}`;
-  const doiMatches = doiSearchSpace.match(/(?:https?:\/\/(?:dx\.)?doi\.org\/|doi\s*[:/]\s*)?(10\.\d{4,9}\/[-._;()/:A-Za-z0-9<>]+)/gi) || [];
+  const doiSearchSpace = [safeInfo.DOI, safeInfo.Custom?.DOI, infoText, fullText].join('\n');
+  const doiMatches = doiSearchSpace.replace(/(10\.\d{4,9}\/)\s+/g, '$1').match(/(?:https?:\/\/(?:dx\.)?doi\.org\/|doi\s*[:/]\s*)?(10\.\d{4,9}\/[-._;()/:A-Za-z0-9<>]+)/gi) || [];
   for (const rawDoi of doiMatches) {
     const parsed = parseIdentifier(rawDoi);
     if (!parsed) continue;
@@ -766,7 +696,7 @@ export function extractLocalPdfMeta({ info = {}, firstPageItems = [], fileName =
   const bodyH = median(lines.map(l => l.h));
   const stopIdx = lines.findIndex(l => SECTION_STOP_RE.test(l.text));
   const topLimitY = estimatedPageHeight * 0.55;
-  const headerLines = (stopIdx !== -1 ? lines.slice(0, stopIdx) : lines.filter(l => l.topY <= topLimitY)).slice(0, 20);
+  const headerLines = lines.filter((l, i) => (stopIdx < 0 || i < stopIdx) && l.topY <= topLimitY).slice(0, 20);
 
   const titleCandidates = headerLines.filter(l => {
     if (l.text.length < 4) return false;
@@ -781,7 +711,7 @@ export function extractLocalPdfMeta({ info = {}, firstPageItems = [], fileName =
 
   if (titleCandidates.length) {
     const maxH = Math.max(...titleCandidates.map(l => l.h));
-    if (maxH > bodyH * 1.12) {
+    if (maxH >= 16 || maxH > bodyH * 1.12 || headerLines.some(l => l.h < maxH * 0.8)) {
       // Clear larger-font title lines
       const threshold = maxH * 0.86;
       const firstTitle = titleCandidates.find(l => l.h >= threshold);
@@ -810,7 +740,7 @@ export function extractLocalPdfMeta({ info = {}, firstPageItems = [], fileName =
         const cur = headerLines[i];
         const prev = picked[picked.length - 1];
         if (cur.topY - prev.topY > prev.h * 1.9) break;
-        if (AFFILIATION_LINE_RE.test(cur.text) || /,.*\band\b/i.test(cur.text)) break;
+        if (HEADER_BOILERPLATE_RE.test(cur.text) || AFFILIATION_LINE_RE.test(cur.text) || /,|\band\b/i.test(cur.text)) break;
         picked.push(cur);
         lastTitleLineIdx = i;
       }
@@ -819,14 +749,7 @@ export function extractLocalPdfMeta({ info = {}, firstPageItems = [], fileName =
   }
 
   const infoTitle = isValidInfoTitle(safeInfo.Title, fileName) ? collapseSpaces(safeInfo.Title) : '';
-  let title = '';
-  if (layoutTitle && layoutTitle.length >= 5) {
-    title = layoutTitle;
-  } else if (infoTitle) {
-    title = infoTitle;
-  } else {
-    title = layoutTitle || cleanFileTitle(fileName);
-  }
+  const title = infoTitle || layoutTitle || cleanFileTitle(fileName);
 
   // 3. Authors right after the title block (before affiliations / Abstract)
   let layoutAuthors = '';
@@ -856,14 +779,17 @@ export function extractLocalPdfMeta({ info = {}, firstPageItems = [], fileName =
   }
 
   const infoAuthors = cleanInfoAuthor(safeInfo.Author);
-  const authors = layoutAuthors || infoAuthors || '';
+  const authors = infoAuthors || layoutAuthors;
 
   const year = detectYear({ lines, fullText, arxivId, info: safeInfo });
-  const venue = detectVenueFromPage(lines, fullText);
+  const venue = detectVenueFromPage(lines) || (arxivId ? 'arXiv' : '');
   const abstract = extractAbstractFromLines(lines);
-  const category = suggestCategory({ title, abstract, venue });
+  const primaryCategory = fullText.match(/\barxiv\s*:\s*\S+\s+\[([a-z.-]+)\]/i)?.[1] || '';
+  const category = suggestCategory({ title, abstract, venue, primaryCategory });
 
   return {
+    primaryCategory,
+    url: parseIdentifier(arxivId || doi)?.url || '',
     title,
     authors,
     year,
@@ -876,21 +802,18 @@ export function extractLocalPdfMeta({ info = {}, firstPageItems = [], fileName =
 }
 
 export function escapeBibtex(str) {
-  if (!str) return '';
-  return String(str)
-    .replace(/\\/g, '\\textbackslash{}')
-    .replace(/([{}&$#_%])/g, '\\$1')
-    .replace(/~/g, '\\textasciitilde{}')
-    .replace(/\^/g, '\\textasciicircum{}');
+  const special = { '\\': '\\textbackslash{}', '~': '\\textasciitilde{}', '^': '\\textasciicircum{}' };
+  return String(str ?? '').replace(/[\\{}&$#_%~^]/g, ch => special[ch] || '\\' + ch);
 }
 
 function escapeBibtexVerbatim(str) {
-  return String(str || '').replace(/[{}]/g, '').trim();
+  return collapseSpaces(str).replace(/[{}\\]/g, '');
 }
 
 function splitPaperAuthors(authorsStr) {
   const s = collapseSpaces(authorsStr);
   if (!s) return [];
+  if (/^[A-Za-zÀ-ž'’-]+,\s+[A-Za-zÀ-ž'’.-]+$/.test(s)) return [s]; // Family, Given
   if (s.includes(';')) {
     return s.split(/\s*;\s*/).map(x => collapseSpaces(x)).filter(Boolean);
   }
@@ -929,13 +852,7 @@ export function buildCitekey(paper, usedKeys = null) {
   }
   if (!surname) surname = p.arxivId ? 'arxiv' : 'paper';
 
-  let year = '';
-  const ym = /\b(19\d{2}|20\d{2})\b/.exec(String(p.year || ''));
-  if (ym) year = ym[1];
-  else if (p.arxivId) {
-    const am = /^(\d{2})(0[1-9]|1[0-2])\./.exec(p.arxivId);
-    if (am) year = String(parseInt(am[1], 10) >= 91 ? 1900 + parseInt(am[1], 10) : 2000 + parseInt(am[1], 10));
-  }
+  const year = String(p.year || '').match(/\b(?:18|19|20)\d{2}\b/)?.[0] || yearFromArxiv(p.arxivId);
 
   const titleWords = String(p.title || '')
     .normalize('NFD')
@@ -975,7 +892,8 @@ function detectBibtexType(paper) {
   if (!venue || /^arxiv\b/i.test(venue) || /\b(?:preprint|biorxiv|medrxiv)\b/i.test(venue)) {
     return 'misc';
   }
-  if (CONFERENCE_VENUE_RE.test(venue)) return 'inproceedings';
+  if (paper.workType === 'journal-article') return 'article';
+  if (paper.workType === 'proceedings-article' || CONFERENCE_VENUE_RE.test(venue)) return 'inproceedings';
   return 'article';
 }
 
@@ -987,12 +905,11 @@ export function paperToBibtex(paper, { citekey = '', usedKeys = null } = {}) {
   const key = citekey || buildCitekey(p, usedKeys);
   const entryType = detectBibtexType(p);
   const authors = splitPaperAuthors(p.authors);
-  const arxivId = normalizeArxivId(p.arxivId) || (parseIdentifier(p.url)?.type === 'arxiv' ? parseIdentifier(p.url).id : '');
-  const eprint = arxivId ? arxivId.replace(/v\d+$/i, '') : '';
+  const arxivId = normalizeArxivId(p.arxivId) || normalizeArxivId(p.url);
   const doi = normalizeDoi(p.doi);
   const venue = collapseSpaces(p.venue);
   const yearMatch = /\b(18\d{2}|19\d{2}|20\d{2})\b/.exec(String(p.year || ''));
-  const year = yearMatch ? yearMatch[1] : collapseSpaces(p.year);
+  const year = yearMatch ? yearMatch[1] : collapseSpaces(p.year) || yearFromArxiv(arxivId);
 
   const fields = [];
   if (p.title) fields.push(['title', escapeBibtex(collapseSpaces(p.title))]);
@@ -1000,13 +917,14 @@ export function paperToBibtex(paper, { citekey = '', usedKeys = null } = {}) {
   if (entryType === 'article' && venue) fields.push(['journal', escapeBibtex(venue)]);
   if (entryType === 'inproceedings' && venue) fields.push(['booktitle', escapeBibtex(venue)]);
   if (year) fields.push(['year', escapeBibtex(year)]);
-  if (eprint) {
-    fields.push(['eprint', escapeBibtexVerbatim(eprint)]);
+  if (arxivId) {
+    fields.push(['eprint', escapeBibtexVerbatim(arxivId)]);
     fields.push(['archivePrefix', 'arXiv']);
     if (p.primaryCategory) fields.push(['primaryClass', escapeBibtexVerbatim(p.primaryCategory)]);
   }
   if (doi) fields.push(['doi', escapeBibtexVerbatim(doi)]);
-  if (p.url) fields.push(['url', escapeBibtexVerbatim(p.url)]);
+  const url = safeURL(p.url) || parseIdentifier(arxivId || doi)?.url;
+  if (url) fields.push(['url', escapeBibtexVerbatim(url)]);
   if (p.abstract) fields.push(['abstract', escapeBibtex(collapseSpaces(p.abstract))]);
 
   const body = fields.map(([k, v]) => `  ${k} = {${v}}`).join(',\n');
@@ -1020,45 +938,4 @@ export function papersToBibtex(papers) {
   const list = Array.isArray(papers) ? papers.filter(Boolean) : [];
   const usedKeys = new Set();
   return list.map(p => paperToBibtex(p, { usedKeys })).join('\n\n');
-}
-
-/**
- * Fetch metadata from arXiv Atom API or Crossref REST API for a parsed or raw identifier.
- * Pure async function (injectable fetchImpl for offline unit tests).
- */
-export async function fetchMetadata(input, { fetchImpl = globalThis.fetch, signal } = {}) {
-  const parsed = typeof input === 'object' && input && input.type ? input : parseIdentifier(input);
-  if (!parsed) throw new Error('无法识别的 arXiv 编号或 DOI');
-  if (typeof fetchImpl !== 'function') throw new Error('当前环境不支持网络请求');
-
-  if (parsed.type === 'arxiv') {
-    const apiUrl = `https://export.arxiv.org/api/query?id_list=${encodeURIComponent(parsed.id)}`;
-    const res = await fetchImpl(apiUrl, { signal });
-    if (!res.ok) throw new Error(`arXiv 接口返回 HTTP ${res.status}`);
-    const xml = await res.text();
-    const meta = parseArxivAtom(xml);
-    if (!meta) throw new Error(`未找到 arXiv:${parsed.id} 对应的论文`);
-    // Keep explicit requested version ID if user requested a specific version or fallback cleanly
-    if (!meta.arxivId) meta.arxivId = parsed.id;
-    if (!meta.doi && parsed.doi) meta.doi = parsed.doi;
-    return meta;
-  }
-
-  if (parsed.type === 'doi') {
-    const apiUrl = `https://api.crossref.org/works/${encodeURIComponent(parsed.id)}`;
-    const res = await fetchImpl(apiUrl, {
-      headers: { Accept: 'application/json' },
-      signal,
-    });
-    if (res.status === 404) throw new Error(`Crossref 未收录该 DOI（${parsed.id}）`);
-    if (!res.ok) throw new Error(`Crossref 接口返回 HTTP ${res.status}`);
-    const json = await res.json();
-    const meta = parseCrossrefWork(json);
-    if (!meta) throw new Error('Crossref 返回的数据无法解析');
-    if (!meta.doi) meta.doi = parsed.id;
-    if (!meta.url) meta.url = `https://doi.org/${meta.doi}`;
-    return meta;
-  }
-
-  throw new Error('不支持的标识符类型');
 }
