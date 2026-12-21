@@ -76,18 +76,14 @@ async function readLocalPdfMeta(bytes, fileName, validateDownload = false) {
     // PDF.js may transfer this buffer. The hash is already computed and the File stays intact.
     task = pdfjs.getDocument({ data: new Uint8Array(bytes) });
     const doc = await task.promise;
-    if (validateDownload) {
-      await doc.getPage(1);
-      await doc.getPage(doc.numPages);
-      return;
-    }
+    const first = await doc.getPage(1);
+    if (doc.numPages > 1) await doc.getPage(doc.numPages);
+    if (validateDownload) return;
     data.info = (await doc.getMetadata().catch(() => null))?.info;
-    const page = await doc.getPage(1);
-    data.pageHeight = page.getViewport({ scale: 1 }).height;
-    data.firstPageItems = (await page.getTextContent()).items;
+    data.pageHeight = first.getViewport({ scale: 1 }).height;
+    data.firstPageItems = (await first.getTextContent().catch(() => ({items:[]}))).items;
   } catch (err) {
-    if (validateDownload) throw err;
-    // Password-protected or malformed PDFs can still be stored with a filename fallback.
+    throw new Error('PDF 无法打开，请确认文件完整且未加密。', {cause: err});
   } finally {
     if (task) await task.destroy().catch(() => {});
   }
