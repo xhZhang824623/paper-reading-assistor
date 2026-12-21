@@ -1,6 +1,7 @@
 // Persistence, Dropbox local-directory sync (`serve.py` -> `data/`), IndexedDB fallback,
 // and local-only API key isolation (`localStorage['paper-reading-keys-v2']`).
-import { emptyState, normalize, newPaper } from './schema.js';
+import { reconcile, prepareMigration, applySnapshot } from './reconcile.js';
+import { emptyState, normalize, newPaper, uid } from './schema.js';
 import { migrate, isV1State } from './migrate.js';
 import { demoPaper } from '../data/demo-paper.js';
 import {
@@ -10,7 +11,7 @@ import {
   stateWithoutKeys,
   dbGetAppStateWithMeta,
   dbPutAppState,
-  dbMigrateLocalFilesToServer,
+  dbMigrateLocalFilesToServer, dbPending, dbAcknowledge,
 } from './db.js';
 
 export const KEY_V2 = 'paper-reading-v2';
@@ -108,7 +109,7 @@ export function hasMeaningfulUserData(state) {
 
 function readLocalStorageCandidate() {
   const ls = getLocalStorage();
-  let raw = null, source = 'fresh', migratedFromV1 = false, corrupt = false, savedAt = 0, hadLegacyInlineKey = false;
+  let linked = false, raw = null, source = 'fresh', migratedFromV1 = false, corrupt = false, savedAt = 0, hadLegacyInlineKey = false;
   if (!ls) return { state: null, source, migratedFromV1, corrupt, savedAt, hadLegacyInlineKey };
 
   try {
@@ -119,6 +120,7 @@ function readLocalStorageCandidate() {
       try {
         const meta = JSON.parse(ls.getItem(KEY_META_V2) || 'null');
         if (meta && typeof meta.savedAt === 'number') savedAt = meta.savedAt;
+        linked = !!meta?.linked && meta.length === v2.length;
       } catch {}
     }
   } catch {
@@ -151,7 +153,7 @@ function readLocalStorageCandidate() {
       state = null;
     }
   }
-  return { state, source: state ? source : 'fresh', migratedFromV1, corrupt, savedAt, hadLegacyInlineKey };
+  return { state, linked, source: state ? source : 'fresh', migratedFromV1, corrupt, savedAt, hadLegacyInlineKey };
 }
 
 function finalizeState(candidateState) {
@@ -168,25 +170,17 @@ function finalizeState(candidateState) {
   return state;
 }
 
-function writeLocalFallbackCache(json, savedAt) {
+function writeLocalFallbackCache(json, savedAt, linked = false) {
   const ls = getLocalStorage();
   if (!ls || json.length >= MAX_LOCALSTORAGE_BYTES ||
       new TextEncoder().encode(json).length >= MAX_LOCALSTORAGE_BYTES) return false;
   try {
     ls.setItem(KEY_V2, json);
-    if (savedAt) ls.setItem(KEY_META_V2, JSON.stringify({ savedAt }));
+    if (savedAt) ls.setItem(KEY_META_V2, JSON.stringify({ savedAt, linked, length: json.length }));
     return true;
   } catch {
     return false; // A small fallback copy is optional.
   }
-}
-
-function removeStaleCache() {
-  try {
-    const ls = getLocalStorage();
-    ls?.removeItem(KEY_V2);
-    ls?.removeItem(KEY_META_V2);
-  } catch {}
 }
 
 async function migrateLegacyKeys(state, local, idb) {
@@ -254,9 +248,51 @@ async function putRemoteStateImmediate(jsonPayload, etag) {
   });
   if (!res.ok) {
     const body = await res.json().catch(() => null);
-    throw new Error(body?.message || body?.error || `HTTP ${res.status}`);
+    throw Object.assign(new Error(body?.message || body?.error || `HTTP ${res.status}`), {status: res.status});
   }
   return res.headers.get('ETag') || undefined;
+}
+
+export const PENDING = 'paper-reading-pending:';
+
+async function pendingEntries() {
+  const rows = hasIndexedDB() ? await dbPending() : [];
+  const ls = getLocalStorage();
+  if (ls) {
+    for (let i = 0; i < ls.length; i++) {
+      const key = ls.key(i);
+      if (key?.startsWith(PENDING)) rows.push(JSON.parse(ls.getItem(key)));
+    }
+  }
+  const latest = new Map();
+  for (const e of rows) if (e && !(latest.get(e.writer)?.seq >= e.seq)) latest.set(e.writer, e);
+  return [...latest.values()].sort((a,b) => a.at - b.at);
+}
+
+async function acknowledge(entry) {
+  if (hasIndexedDB()) await dbAcknowledge(entry);
+  const ls = getLocalStorage(), key = PENDING + entry.writer;
+  if (JSON.parse(ls?.getItem(key) || 'null')?.seq === entry.seq) ls.removeItem(key);
+}
+
+// Re-read after a failed compare-and-swap. Receipts make an ambiguous
+// response safe to retry, even if the user has since deleted migrated rows.
+async function publish(entry, remote) {
+  for (let i = 0; i < 4; i++) {
+    if (remote.state?.syncApplied?.[entry.writer] >= entry.seq) return remote;
+    let local = entry.state, files;
+    if (entry.legacy) ({ state: local, files } = prepareMigration(local, remote.state));
+    if (entry.staticFiles) await dbMigrateLocalFilesToServer(local, files);
+    const state = reconcile(entry.base, local, remote.state);
+    state.syncApplied = { ...state.syncApplied, [entry.writer]: entry.seq };
+    try {
+      const etag = await putRemoteStateImmediate(serializeState(state), remote.etag);
+      return { state, etag };
+    } catch (err) {
+      if (err.status !== 412 || i === 3) throw err;
+      remote = await readRemoteState();
+    }
+  }
 }
 
 export const store = {
@@ -303,16 +339,20 @@ export const store = {
   },
 
   async init() {
-    await this.flush();
+    await this._inFlightPromise;
+    clearTimeout(this._saveTimer);
+    clearTimeout(this._retryTimer);
+    this._writer = uid();
+    this._pending = null;
+    this._retryDelay = 1500;
+    this._linked = false;
     this._remoteReady = false;
+    this._etag = null;
     this.syncStatus = 'idle';
-    this.lastSyncedAt = null;
-    this.lastSaveError = null;
-
+    this.lastSyncedAt = this.lastSaveError = null;
     const local = readLocalStorageCandidate();
     const [status, idb] = await Promise.all([
-      probeDropboxServer(),
-      dbGetAppStateWithMeta().catch(error => ({ error })),
+      probeDropboxServer(), dbGetAppStateWithMeta().catch(error => ({error})),
     ]);
     this.storageMode = status ? 'dropbox-local' : 'indexeddb';
     this.storageDataDir = status?.dataDir || 'data';
@@ -323,162 +363,231 @@ export const store = {
     };
     this.state = finalizeState(local.state);
     try {
-      // Rescue inline legacy keys before a directory or IndexedDB copy wins.
       await migrateLegacyKeys(this.state, local, idb);
-      if (idb.state && (!local.state || idb.savedAt >= local.savedAt)) {
-        try {
-          this.state = finalizeState(migrate(idb.state));
-          this.loadInfo.source = 'indexeddb';
-          this.loadInfo.migratedFromV1 = false;
-        } catch (err) {
-          // A valid directory snapshot can still restore a broken browser cache.
-          idb.error = err;
-        }
+      const useIdb = idb.state && (!local.state || idb.savedAt >= local.savedAt);
+      if (useIdb) {
+        this.state = finalizeState(migrate(idb.state));
+        this.loadInfo.source = 'indexeddb';
       }
-
+      if (idb.error) throw idb.error;
+      this._linked = !!(useIdb ? idb.linked : local.linked);
+      this._base = this._linked ? stripApiKeys(this.state) : emptyState();
+      this._rememberKeys();
       if (status) {
-        const remote = await readRemoteState();
-        this._etag = remote.etag;
-        if (remote.state) {
-          this.state = finalizeState(remote.state);
-          this.loadInfo.source = 'dropbox-local';
-          this.loadInfo.migratedFromV1 = false;
-          this._synced();
-        } else {
-          // Never publish a potentially incomplete migration after an IDB read error.
-          if (idb.error) throw idb.error;
-          if (hasMeaningfulUserData(this.state)) {
-            await dbMigrateLocalFilesToServer();
-            this._etag = await putRemoteStateImmediate(serializeState(this.state), this._etag);
-            this.loadInfo.migratedToDropbox = true;
-            this._synced();
-          }
-        }
-        this._remoteReady = true;
-        await this._cacheState(serializeState(this.state), false);
+        await this._connect();
       } else {
-        if (idb.error) throw idb.error;
-        if (this.loadInfo.source === 'indexeddb' && !local.hadLegacyInlineKey) {
-          this._synced(idb.savedAt || Date.now());
-        } else {
-          await this._cacheState(serializeState(this.state), true);
-          this.loadInfo.migratedToIndexedDB = !!local.state && hasIndexedDB() && !this.lastSaveError;
-        }
+        await this._cache(stripApiKeys(this.state));
+        this._synced();
+        this._retry();
       }
     } catch (err) {
       this._failed(err);
+      this._retry();
     }
     return this.state;
   },
 
-  _synced(at = Date.now()) {
+  _rememberKeys() {
+    this._keys = JSON.stringify(Object.values(this.state.settings.ai.providers).map(p => p.apiKey));
+  },
+
+  _synced() {
     this.lastSaveError = null;
     this.syncStatus = 'synced';
-    this.lastSyncedAt = new Date(at).toISOString();
+    this.lastSyncedAt = new Date().toISOString();
+    this._retryDelay = 1500;
     this.notify('sync');
   },
 
-  _failed(err) {
-    this.lastSaveError = err;
+  _failed(error) {
+    const first = !this.lastSaveError;
+    this.lastSaveError = error;
     this.syncStatus = 'error';
-    this.notify('save-failed', err);
-    return { ok: false, error: err };
+    if (first) this.notify('save-failed', error);
+    return { ok: false, error };
   },
 
-  _cacheState(json, primary) {
-    const savedAt = Date.now();
-    const wrote = writeLocalFallbackCache(json, savedAt);
-    const revision = ++this._revision;
-    if (!hasIndexedDB()) {
-      if (primary && !wrote && typeof window !== 'undefined') throw new Error('浏览器存储不可用');
-      return;
+  // The ordinary cache can be refreshed by any tab. The per-writer journal
+  // survives a stale cache, a lost PUT response, and another tab's cache writes.
+  _cache(snapshot, entry = null) {
+    const now = Date.now();
+    const wrote = writeLocalFallbackCache(JSON.stringify(snapshot), now, this._linked);
+    let journaled = !entry;
+    const ls = getLocalStorage();
+    if (entry && ls) {
+      try {
+        const value = JSON.stringify(entry);
+        if (value.length < MAX_LOCALSTORAGE_BYTES) {
+          ls.setItem(PENDING + entry.writer, value);
+          journaled = true;
+        }
+      } catch {} // IndexedDB transaction below is independent of LS quota.
     }
-    const write = () => dbPutAppState(JSON.parse(json), savedAt);
-    // Preserve the order of rapid edits and only report the newest write.
-    const pending = Promise.resolve(this._idbWritePromise).then(write);
-    this._idbWritePromise = pending.then(() => {
-      if (revision !== this._revision) return;
-      if (!wrote) removeStaleCache();
-      if (primary) this._synced(savedAt);
-    }).catch(err => {
-      if (primary && revision === this._revision) this._failed(err);
-    });
-    return this._idbWritePromise;
+    if (!hasIndexedDB()) {
+      if (typeof window !== 'undefined' && (!wrote || !journaled)) throw new Error('浏览器没有可用的本机存储');
+      return Promise.resolve();
+    }
+    const write = async () => {
+      try { await dbPutAppState(snapshot, now, this._linked, entry); }
+      catch (error) { if (!wrote || !journaled) throw error; }
+    };
+    const pending = Promise.resolve(this._idbWritePromise).then(write, write);
+    this._idbWritePromise = pending.catch(() => {});
+    return pending;
   },
 
-  // Keep the existing synchronous result. Async failures also reach subscribers.
+  async _connect() {
+    await this._idbWritePromise;
+    let remote = await readRemoteState();
+    let revision = this._revision;
+    const entries = await pendingEntries();
+    const snapshot = stripApiKeys(this.state);
+    if (!entries.length && !this._linked && hasMeaningfulUserData(snapshot)) {
+      // Stage the original before a directory snapshot can replace either
+      // cache. The migration id survives a lost response or a second startup.
+      const entry = this._entry(snapshot);
+      revision = entry.seq;
+      entry.legacy = true;
+      entry.staticFiles = true;
+      await this._cache(snapshot, entry);
+      entries.push(entry);
+    }
+    for (const entry of entries) {
+      remote = await publish(entry, remote);
+      await acknowledge(entry);
+      if (entry.legacy || entry.staticFiles) this.loadInfo.migratedToDropbox = true;
+    }
+    if (this._revision !== revision) return this._connect();
+    this._remoteReady = true;
+    this._linked = true;
+    this._pending = null;
+    this.storageMode = 'dropbox-local';
+    setDbStorageMode(this.storageMode);
+    if (remote.state) {
+      this.loadInfo.source = 'dropbox-local';
+      this.state = finalizeState(structuredClone(remote.state));
+    }
+    this._etag = remote.etag;
+    this._base = stripApiKeys(this.state);
+    this._rememberKeys();
+    await this._cache(this._base);
+    this._synced();
+  },
+
+  _entry(state) {
+    return { writer: this._writer ||= uid(), seq: ++this._revision, at: Date.now(),
+      state, base: this._base || emptyState(), etag: this._etag,
+      staticFiles: this.storageMode !== 'dropbox-local', legacy: !this._linked };
+  },
+
+  // Callers that announce success must await durable, or use commit() for a
+  // destructive operation. A queued request is not a directory acknowledgement.
   save() {
     try {
-      writeLocalApiKeys(this.state);
-      const json = serializeState(this.state);
+      const previous = this._keys;
+      this._rememberKeys();
+      if (this._keys !== previous) {
+        try { writeLocalApiKeys(this.state); }
+        catch (err) { this._keys = previous; throw err; }
+      }
+      const entry = this._entry(stripApiKeys(this.state));
       const remote = this.storageMode === 'dropbox-local';
-      if (remote && !this._remoteReady) throw new Error('本地目录尚未成功读取或迁移，请检查后重新加载。');
-      this.lastSaveError = null;
+      const durable = this._cache(entry.state, entry);
+      this._pending = entry;
       this.syncStatus = 'syncing';
-      this._cacheState(json, !remote);
-      if (remote) this._scheduleRemoteSave(json);
-      else if (!hasIndexedDB()) this.syncStatus = 'idle';
       this.notify('save');
-      return { ok: true };
-    } catch (err) {
-      return this._failed(err);
-    }
-  },
-
-  _scheduleRemoteSave(jsonPayload) {
-    this._pendingRemoteJson = jsonPayload;
-    clearTimeout(this._saveTimer);
-    this._saveTimer = setTimeout(() => this._flushRemoteQueue(), REMOTE_DEBOUNCE_MS);
-  },
-
-  _flushRemoteQueue() {
-    clearTimeout(this._saveTimer);
-    this._saveTimer = null;
-    if (this._inFlightPromise || this._pendingRemoteJson === null) return this._inFlightPromise;
-    const payload = this._pendingRemoteJson;
-    this._pendingRemoteJson = null;
-    this._inFlightPromise = putRemoteStateImmediate(payload, this._etag)
-      .then(etag => {
-        this._etag = etag;
-        if (this._pendingRemoteJson === null) this._synced();
-      })
-      .catch(err => this._failed(err))
-      .finally(() => {
-        this._inFlightPromise = null;
-        if (this._pendingRemoteJson !== null && !this._saveTimer) this._flushRemoteQueue();
-      });
-    return this._inFlightPromise;
+      durable.then(() => {
+        if (this._pending === entry && !remote) this._synced();
+      }).catch(err => this._failed(err));
+      if (remote && !this._remoteReady) throw new Error('本地目录尚未成功读取，已暂停同步');
+      if (remote) {
+        clearTimeout(this._saveTimer);
+        this._saveTimer = setTimeout(() => this.flush(), REMOTE_DEBOUNCE_MS);
+      }
+      return { ok: true, durable };
+    } catch (err) { return this._failed(err); }
   },
 
   async flush() {
-    while (this._inFlightPromise || this._pendingRemoteJson !== null) await this._flushRemoteQueue();
+    clearTimeout(this._saveTimer);
+    if (this._inFlightPromise) await this._inFlightPromise;
     await this._idbWritePromise;
+    if (this.storageMode !== 'dropbox-local' || !this._remoteReady || this._transaction) return;
+    if (this._inFlightPromise) return this._inFlightPromise;
+    this._inFlightPromise = this._drain().catch(err => {
+      this._failed(err);
+      this._retry();
+    }).finally(() => { this._inFlightPromise = null; });
+    return this._inFlightPromise;
   },
 
-  async reloadFromLocalDir() {
-    try {
-      if (this._pendingRemoteJson !== null || this._inFlightPromise) {
-        await this.flush();
-        if (this.lastSaveError) return { ok: false, error: this.lastSaveError };
+  async _drain() {
+    while (this._pending) {
+      const entry = this._pending;
+      const remote = await publish(entry, {state: this._base, etag: this._etag});
+      this._etag = remote.etag;
+      this._base = remote.state;
+      await acknowledge(entry);
+      if (this._pending !== entry) {
+        // Edits made while PUT was in flight are relative to the last
+        // snapshot sent, not the (possibly older) directory baseline.
+        this._pending.base = entry.state;
+        await this._cache(this._pending.state, this._pending);
+        continue;
       }
+      const hadConflicts = (this.state.syncConflicts || []).length;
+      applySnapshot(this.state, mergeLocalApiKeys(structuredClone(remote.state)));
+      this._rememberKeys();
+      this._pending = null;
+      await this._cache(this._base);
+      if (this._base.syncConflicts?.length > hadConflicts) this.notify('conflict');
+    }
+    if (this.syncStatus === 'syncing' || this.lastSaveError) this._synced();
+  },
+
+  _retry() {
+    if (typeof window === 'undefined') return;
+    clearTimeout(this._retryTimer);
+    this._retryTimer = setTimeout(() => this.resume(), this._retryDelay);
+    this._retryDelay = Math.min(this._retryDelay * 2, 30000);
+  },
+
+  async resume() {
+    if (this._transaction || this._connecting || this._inFlightPromise || !this.state) return;
+    if (this._remoteReady) {
+      if (this._pending) return this.flush();
+      if (!document.querySelector('dialog[open], input:focus, textarea:focus')) await this.reloadFromLocalDir(true);
+      return;
+    }
+    this._connecting = true;
+    try {
+      if (!await probeDropboxServer(10000)) return this._retry();
+      await this._connect();
+      this.notify('reload');
+    } catch (error) {
+      this._failed(error);
+      this._retry();
+    } finally { this._connecting = false; }
+  },
+
+  async reloadFromLocalDir(onlyChanged = false) {
+    try {
+      await this.flush();
+      if (this._pending || this._transaction) throw this.lastSaveError || new Error('仍有待同步修改');
       const revision = this._revision;
       const remote = await readRemoteState();
-      if (revision !== this._revision || this._pendingRemoteJson !== null || this._inFlightPromise) {
-        return { ok: false, error: new Error('读取时发生了新的编辑，请稍后重试。') };
-      }
-      if (!remote.state) return { ok: true, empty: true };
+      if (revision !== this._revision || this._transaction) return {ok:false, error:new Error('正在编辑')};
+      if (!remote.state) return {ok:true, empty:true};
+      if (onlyChanged && this._etag === remote.etag) return {ok:true};
       this._etag = remote.etag;
-      this._remoteReady = true;
       this.state = finalizeState(remote.state);
-      this._cacheState(serializeState(this.state), false);
+      this._base = stripApiKeys(this.state);
+      this._rememberKeys();
+      await this._cache(this._base);
       this._synced();
       this.notify('reload');
-      return { ok: true, empty: false };
-    } catch (err) {
-      this.lastSaveError = err;
-      this.syncStatus = 'error';
-      return { ok: false, error: err };
-    }
+      return {ok:true};
+    } catch (error) { return this._failed(error); }
   },
 
   subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
@@ -495,16 +604,9 @@ export const store = {
   },
 };
 
-// Best-effort flush if page hides while a 250ms debounce is pending.
 if (typeof globalThis.addEventListener === 'function') {
-  globalThis.addEventListener('visibilitychange', () => {
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && store._pendingRemoteJson !== null) {
-      store.flush();
-    }
-  });
-  globalThis.addEventListener('pagehide', () => {
-    if (store._pendingRemoteJson !== null) store.flush();
-  });
+  for (const event of ['online','focus']) globalThis.addEventListener(event, () => store.resume());
+  globalThis.addEventListener('pagehide', () => { if (store._pending) store.flush(); });
 }
 
 export function paperById(id) { return store.state.papers.find(p => p.id === id) || null; }

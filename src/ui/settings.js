@@ -1,4 +1,4 @@
-import { store, KEY_V2, KEY_KEYS_V2, KEY_META_V2 } from '../state/store.js';
+import { store, KEY_V2, KEY_KEYS_V2, KEY_META_V2, PENDING } from '../state/store.js';
 import { $, html, raw, render, toast, confirmDialog, download } from './dom.js';
 import { PROVIDERS, EFFORTS, aiReady, testConnection, providerConfig } from '../ai/adapter.js';
 import { AI_PROVIDERS, newPaper } from '../state/schema.js';
@@ -25,7 +25,7 @@ function formatSyncStatus() {
   }
   if (store.lastSyncedAt) {
     const t = new Date(store.lastSyncedAt).toLocaleString('zh-CN', { hour12: false });
-    return `${isDropbox ? '本地目录' : '浏览器'}已同步（${t}）`;
+    return `${isDropbox ? '本地目录已同步' : '仅在浏览器中保存'}（${t}）`;
   }
   return isDropbox ? '已连接本地目录（尚无新变更写入）· API Key 仅存本机浏览器' : '本机就绪 · API Key 仅存本机浏览器';
 }
@@ -110,6 +110,7 @@ export async function show(container) {
         </dl>
         <div class="row" style="margin-top:12px;flex-wrap:wrap">
           ${isDropbox ? html`<button class="btn btn-primary" type="button" id="reloadLocalDir">立即从本地目录重新加载</button>` : ''}
+          <button class="btn" id="exportConflicts" ${s.syncConflicts?.length ? '' : 'hidden'}>导出冲突记录</button>
           <button class="btn" id="exportJson">导出全部记录（JSON）</button>
           <button class="btn" id="importJson">从备份恢复…</button>
           <button class="btn" id="exportKnowledge">导出知识（Markdown）</button>
@@ -170,10 +171,12 @@ export async function show(container) {
       ai.providers[id].baseUrl = $(`[data-baseurl="${id}"]`).value.trim();
     }
   };
-  $('#saveAi').onclick = () => {
+  $('#saveAi').onclick = async () => {
     readAiForm();
     const r = store.save();
-    if (r.ok) toast(aiReady(s.settings) ? `AI 已启用：${PROVIDERS[ai.provider].label} · ${providerConfig(s.settings).model}` : 'AI 设置已保存（当前未启用或没有 Key）', { type: 'ok' });
+    if (!r.ok) return;
+    try { await r.durable; } catch { return; }
+    toast(aiReady(s.settings) ? `AI 已启用：${PROVIDERS[ai.provider].label} · ${providerConfig(s.settings).model}` : 'AI 设置已存本机（当前未启用或没有 Key）', { type: 'ok' });
     const top = container.scrollTop;
     show(container).then(() => { container.scrollTop = top; });
   };
@@ -196,11 +199,6 @@ export async function show(container) {
   const reloadBtn = $('#reloadLocalDir');
   if (reloadBtn) {
     reloadBtn.onclick = async () => {
-      if (store.lastSaveError && !await confirmDialog({
-        title: '重新加载本地目录？',
-        message: '上次同步失败。重新加载会替换浏览器中尚未同步的修改，建议先导出备份。',
-        confirmText: '重新加载', danger: true,
-      })) return;
       reloadBtn.disabled = true;
       reloadBtn.textContent = '正在重新加载…';
       const r = await store.reloadFromLocalDir();
@@ -222,6 +220,7 @@ export async function show(container) {
     };
   }
 
+  $('#exportConflicts').onclick = () => download(JSON.stringify(s.syncConflicts, null, 2), 'conflicts.json', 'application/json');
   $('#exportJson').onclick = () => download(exportJSON(s), 'paper-reading-backup-' + new Date().toISOString().slice(0, 10) + '.json', 'application/json');
   $('#exportKnowledge').onclick = () => download(knowledgeMarkdown(s), 'knowledge.md', 'text/markdown');
   $('#importJson').onclick = () => $('#importFile').click();
@@ -254,6 +253,7 @@ export async function show(container) {
       localStorage.removeItem(KEY_V2);
       localStorage.removeItem(KEY_KEYS_V2);
       localStorage.removeItem(KEY_META_V2);
+      for (const key of Object.keys(localStorage)) if (key.startsWith(PENDING)) localStorage.removeItem(key);
     } catch {}
     try { indexedDB.deleteDatabase('paper-reading-files'); } catch {}
     location.hash = '#/home';

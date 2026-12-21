@@ -306,7 +306,11 @@ class Handler(SimpleHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {'ok': False, 'error': err_code, 'message': err_msg})
                     return
                 bucket, key, target = info
-                size = atomic_write(target, self._body_chunks())
+                with STATE_LOCK:
+                    if self.headers.get('If-None-Match') == '*' and target.exists():
+                        self._send_json(HTTPStatus.PRECONDITION_FAILED, {'ok': False, 'error': 'file_exists'})
+                        return
+                    size = atomic_write(target, self._body_chunks())
                 self._send_json(HTTPStatus.OK, {'ok': True, 'bucket': bucket, 'key': key, 'size': size})
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {'ok': False, 'error': 'not_found'})

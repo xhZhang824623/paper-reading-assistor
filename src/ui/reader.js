@@ -671,7 +671,7 @@ async function act(action, color = 'yellow') {
   if (action === 'highlight') {
     const note = addNote('highlight', sel, '', color);
     clearSelection();
-    if (note) toast('已高亮 · ' + highlightColorMeta(color).label, { type: 'ok' });
+    if (note) note.durable.then(() => toast('已高亮 · ' + highlightColorMeta(color).label, { type: 'ok' })).catch(() => {});
     return;
   }
   if (action === 'note') return notePopover(sel);
@@ -693,7 +693,7 @@ function addNote(type, sel, text, color = 'yellow') {
   touchSession(store.state, R.paper.id);
   const r = store.save();
   refreshMarks();
-  return r.ok ? n : null;
+  return r.ok ? r : null;
 }
 
 // ---------- popovers ----------
@@ -792,10 +792,11 @@ function notePopover(sel) {
     const text = ta.value.trim();
     if (!text) { ta.focus(); return; }
     const type = pop.querySelector('input[name=ntype]:checked').value;
-    addNote(type, sel, text);
+    const saved = addNote(type, sel, text);
+    if (!saved) return;
     clearSelection();
     hidePopover();
-    toast('笔记已保存', { type: 'ok' });
+    saved.durable.then(() => toast('笔记已存本机', { type: 'ok' })).catch(() => {});
   };
   pop.querySelector('[data-save]').onclick = save;
   ta.onkeydown = e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); };

@@ -35,5 +35,10 @@ export function updateSidebar(route = '', params = {}) {
     : html`<div class="hint" style="padding:0 10px">还没有打开过论文</div>`);
   const status = $('#saveStatus');
   if (store.lastSaveError) { status.textContent = '保存失败，请导出备份'; status.className = 'error'; }
-  else { status.textContent = ''; status.className = ''; }
+  else {
+    const remote = store.storageMode === 'dropbox-local';
+    status.textContent = store.syncStatus === 'syncing' ? (remote ? '待写入本地目录' : '正在保存')
+      : (remote ? '本地目录已同步' : '仅在浏览器中保存');
+    status.className = '';
+  }
 }

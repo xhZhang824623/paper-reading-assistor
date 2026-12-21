@@ -57,11 +57,10 @@ async function boot() {
   }
   store.subscribe(type => {
     if (type === 'save-failed') {
-      const err = store.lastSaveError;
-      const msg = store.storageMode === 'dropbox-local'
-        ? '本地目录同步保存失败' + (err && err.message ? `（${err.message}）` : '') + '。请检查 serve.py 是否仍在运行，或到设置页导出备份。'
-        : '浏览器存储失败' + (err && err.name === 'QuotaExceededError' ? '：空间不足' : '') + '。本次修改没有保存，请到设置页导出备份。';
-      toast(msg, { type: 'error' });
+      toast('保存或同步未完成，请保留页面并检查设置中的存储状态。', { type: 'error' });
+    }
+    if (type === 'conflict') {
+      toast('发现并发修改，已保留两个版本。请在设置中导出冲突记录。', { sticky: true });
     }
     if (type === 'reload') {
       applySettings();
@@ -69,9 +68,7 @@ async function boot() {
       route();
       return;
     }
-    if (type !== 'sync') {
-      updateSidebar(active ? active.name : '', parseHash().params);
-    }
+    updateSidebar(active ? active.name : '', parseHash().params);
   });
   if (!store.lastSaveError && closeStaleSessions(store.state)) store.save();
   if (store.loadInfo.migratedFromV1) toast('已从旧版本迁移你的论文、笔记和记录。旧数据保留未动。', { type: 'ok', sticky: true });

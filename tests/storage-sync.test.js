@@ -446,7 +446,7 @@ test('store & db integration: Node graceful degradation, local key isolation, mi
   }
 });
 
-test('existing directory wins, while a legacy local key survives and can be cleared', async () => {
+test('existing directory and independent browser library merge, while a legacy local key survives and can be cleared', async () => {
   const ls = globalThis.localStorage = createMemoryStorage();
   const directory = emptyState();
   directory.papers.push(newPaper({ id: 'from-directory' }));
@@ -462,6 +462,7 @@ test('existing directory wins, while a legacy local key survives and can be clea
   await store.init();
   assert.equal(store.loadInfo.source, 'dropbox-local');
   assert.equal(store.state.papers[0].id, 'from-directory');
+  assert.ok(store.state.papers.some(p => p.id === 'browser-only'));
   assert.equal(store.state.settings.ai.providers.anthropic.apiKey, 'fixture-local');
   assert.ok(!ls.getItem(KEY_V2).includes('fixture-local'));
   assert.equal(store.load().settings.ai.providers.anthropic.apiKey, 'fixture-local');
@@ -476,7 +477,7 @@ test('existing directory wins, while a legacy local key survives and can be clea
   assert.equal(JSON.parse(ls.getItem(KEY_KEYS_V2)).anthropic.apiKey, '');
 });
 
-test('stale directory writes notify save-failed and never replace another device’s changes', async t => {
+test('stale directory writes rebase local changes without replacing the new remote snapshot', async t => {
   globalThis.localStorage = createMemoryStorage();
   setStoreApiBase(server.baseUrl);
   await store.init();
@@ -492,10 +493,11 @@ test('stale directory writes notify save-failed and never replace another device
   store.state.settings.research = 'local change';
   store.save();
   await store.flush();
-  assert.equal(store.syncStatus, 'error');
-  assert.ok(failure instanceof Error);
-  assert.equal(store.lastSaveError, failure);
-  assert.deepEqual(JSON.parse(await fs.readFile(stateFile, 'utf8')), updated);
+  assert.equal(store.syncStatus, 'synced');
+  assert.equal(failure, undefined);
+  const merged = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+  assert.deepEqual(merged.papers, updated.papers);
+  assert.equal(merged.settings.research, 'local change');
   assert.equal((await store.reloadFromLocalDir()).ok, true);
   assert.equal(store.lastSaveError, null);
   assert.equal(store.state.papers[0].id, 'remote-version');

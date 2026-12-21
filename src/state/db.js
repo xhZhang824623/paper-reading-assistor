@@ -91,13 +91,22 @@ function isBinary(bucket) {
   return bucket === STORE || bucket === THUMBS;
 }
 
-async function remotePut(bucket, id, value) {
+async function remotePut(bucket, id, value, createOnly = false) {
   const binary = isBinary(bucket);
   const res = await fetch(fileUrl(bucket, id), {
     method: 'PUT',
-    headers: { 'Content-Type': binary ? 'application/octet-stream' : 'application/json; charset=utf-8' },
+    headers: { ...(createOnly ? { 'If-None-Match': '*' } : {}), 'Content-Type': binary ? 'application/octet-stream' : 'application/json; charset=utf-8' },
     body: binary ? value : JSON.stringify(value),
   });
+  if (createOnly && res.status === 412) {
+    const previous = await fetch(fileUrl(bucket, id), {cache:'no-store'});
+    if (previous.ok) {
+      const a = new Uint8Array(await previous.arrayBuffer());
+      const b = new Uint8Array(await (binary ? value : new Blob([JSON.stringify(value)])).arrayBuffer());
+      if (a.length === b.length && a.every((v,i) => v === b[i])) return;
+    }
+    throw new Error('同名文件已变化，已保留两边的数据，请检查后重试');
+  }
   if (!res.ok) throw new Error(`本地目录文件写入失败（HTTP ${res.status}）`);
 }
 
@@ -180,28 +189,44 @@ export async function dbGetAppStateWithMeta() {
   return withStore('readonly', s => {
     const state = s.get(APP_STATE_KEY);
     const meta = s.get(APP_STATE_META_KEY);
-    return () => ({ state: state.result || null, savedAt: meta.result?.savedAt || 0 });
+    return () => ({ state: state.result || null, savedAt: meta.result?.savedAt || 0, linked: meta.result?.linked });
   }, APP_STATE);
 }
 
-export async function dbPutAppState(state, savedAt = Date.now()) {
+export async function dbPutAppState(state, savedAt = Date.now(), linked = false, entry = null) {
   if (!hasIndexedDB()) return;
   return withStore('readwrite', s => {
     s.put(stateWithoutKeys(state), APP_STATE_KEY);
-    s.put({ savedAt }, APP_STATE_META_KEY);
+    s.put({ savedAt, linked }, APP_STATE_META_KEY);
+    if (entry) s.put(entry, 'pending:' + entry.writer);
   }, APP_STATE);
 }
 
-// Upload sequentially and publish state.json only when all four buckets succeeded.
-// Propagate failures so a later launch can retry the migration from IndexedDB.
-export async function dbMigrateLocalFilesToServer() {
+// Keep a separate durable outbox for each tab. An old response may only
+// acknowledge the exact version it sent, never a later edit.
+export function dbPending() {
+  return withStore('readonly', s => s.getAll(IDBKeyRange.bound('pending:', 'pending:￿')), APP_STATE);
+}
+
+export function dbAcknowledge(entry) {
+  return withStore('readwrite', s => {
+    const key = 'pending:' + entry.writer;
+    const req = s.get(key);
+    req.onsuccess = () => { if (req.result?.seq === entry.seq) s.delete(key); };
+  }, APP_STATE);
+}
+
+export async function dbMigrateLocalFilesToServer(state, files = {}) {
   if (!hasIndexedDB()) return { migrated: 0 };
   let migrated = 0;
   for (const bucket of FILE_BUCKETS) {
-    for (const key of await idbKeys(bucket)) {
+    const name = bucket === THUMBS ? 'events' : 'papers';
+    for (const {id} of state[name]) {
+      const key = files[name]?.[id] ?? id;
       const value = await idbGet(bucket, key);
       if (value == null) continue;
-      await remotePut(bucket, key, value);
+      await remotePut(bucket, id, value, true);
+      if (key !== id) await idbPut(bucket, id, value);
       migrated++;
     }
   }
