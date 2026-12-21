@@ -1,6 +1,8 @@
 // Dual-mode file & app-state storage:
 // - 'dropbox-local' mode: reads/writes `/api/storage/files/<bucket>/<key>` (falling back to IndexedDB on network errors).
 // - 'indexeddb' mode: stores files and full `app_state` in browser IndexedDB (DB version 4, no 5 MB cap).
+import { sha256Hex } from '../domain/sha256.js';
+
 export const DB_NAME = 'paper-reading-files';
 export const DB_VERSION = 4;
 
@@ -11,6 +13,7 @@ const TRANSLATIONS = 'translations';
 export const APP_STATE = 'app_state';
 
 const APP_STATE_KEY = 'paper-reading-v2';
+const MIGRATION_RECEIPT = 'migration:receipt';
 const APP_STATE_META_KEY = 'paper-reading-meta';
 export const FILE_BUCKETS = [STORE, THUMBS, TEXTS, TRANSLATIONS];
 const VALID_KEY_RE = /^[A-Za-z0-9._-]+$/;
@@ -91,11 +94,11 @@ function isBinary(bucket) {
   return bucket === STORE || bucket === THUMBS;
 }
 
-async function remotePut(bucket, id, value, createOnly = false) {
+async function remotePut(bucket, id, value, createOnly = false, prior = null) {
   const binary = isBinary(bucket);
   const res = await fetch(fileUrl(bucket, id), {
     method: 'PUT',
-    headers: { ...(createOnly ? { 'If-None-Match': '*' } : {}), 'Content-Type': binary ? 'application/octet-stream' : 'application/json; charset=utf-8' },
+    headers: { ...(prior ? { 'If-Match': '"' + prior + '"' } : createOnly ? { 'If-None-Match': '*' } : {}), 'Content-Type': binary ? 'application/octet-stream' : 'application/json; charset=utf-8' },
     body: binary ? value : JSON.stringify(value),
   });
   if (createOnly && res.status === 412) {
@@ -110,8 +113,22 @@ async function remotePut(bucket, id, value, createOnly = false) {
   if (!res.ok) throw new Error(`本地目录文件写入失败（HTTP ${res.status}）`);
 }
 
+// Translation batches can finish while the state PUT is in flight.
+const localWrites = new Set();
+export const dbFlushLocalFiles = () => Promise.all(localWrites);
+let localFileRevision = 0;
+export const dbFileRevision = () => localFileRevision;
+
 async function putFile(bucket, id, value, createOnly = false) {
-  if (storageMode !== 'dropbox-local') return idbPut(bucket, id, value);
+  if (storageMode !== 'dropbox-local') {
+    const write = idbPut(bucket, id, value);
+    localWrites.add(write);
+    try {
+      const result = await write;
+      localFileRevision++;
+      return result;
+    } finally { localWrites.delete(write); }
+  }
   // A failed upload must reach the import flow so it can roll back the paper.
   await remotePut(bucket, id, value, createOnly);
   if (hasIndexedDB()) await idbPut(bucket, id, value).catch(() => {});
@@ -214,6 +231,11 @@ export function dbPending() {
   return withStore('readonly', s => s.getAll(IDBKeyRange.bound('pending:', 'pending:￿')), APP_STATE);
 }
 
+// Keep the confirmed ID map outside the outbox so a late tab can use it
+// after the originating tab has acknowledged all pending writes.
+export const dbMigrationReceipt = () => idbGet(APP_STATE, MIGRATION_RECEIPT);
+export const dbSaveMigrationReceipt = receipt => idbPut(APP_STATE, MIGRATION_RECEIPT, receipt);
+
 // A migration checkpoint must never write an older snapshot over live edits.
 export const dbStageMigration = entry => idbPut(APP_STATE, 'pending:' + entry.writer, entry);
 
@@ -225,21 +247,48 @@ export function dbAcknowledge(entry) {
   }, APP_STATE);
 }
 
-export async function dbMigrateLocalFilesToServer(state, files = {}, confirmed = null) {
+// Track each destination independently. A state receipt says nothing about
+// translation batches completed since the state PUT. Persist the attempted
+// digest as well, in case the browser closes before receiving a file response.
+async function migrateFile(writer, bucket, id, value) {
+  const key = 'migration:file:' + writer + ':' + bucket + '/' + id;
+  const bytes = isBinary(bucket) ? new Uint8Array(await value.arrayBuffer())
+    : new TextEncoder().encode(JSON.stringify(value));
+  const digest = sha256Hex(bytes);
+  const version = await idbGet(APP_STATE, key);
+  let prior = version?.confirmed;
+  if (version?.pending) {
+    const response = await fetch(fileUrl(bucket, id), { cache: 'no-store' });
+    if (response.ok) {
+      const current = sha256Hex(new Uint8Array(await response.arrayBuffer()));
+      if (current === version.pending) prior = current;
+      else if (current !== prior) throw new Error('目录文件已被修改，已保留两边的数据');
+    } else if (response.status === 404) {
+      prior = null;
+    } else throw new Error('无法核对上次文件上传');
+  }
+  if (prior !== digest) {
+    await idbPut(APP_STATE, key, { confirmed: prior, pending: digest });
+    await remotePut(bucket, id, value, true, prior);
+  }
+  if (version?.confirmed !== digest || version?.pending) {
+    await idbPut(APP_STATE, key, { confirmed: digest });
+  }
+  return prior !== digest;
+}
+
+export async function dbMigrateLocalFilesToServer(state, files = {}, migration = null) {
   if (!hasIndexedDB()) return { migrated: 0 };
-  // A follow-up edit must not upload a confirmed PDF again. New papers,
-  // attachments added to metadata-only rows and new events still carry files.
-  const papers = new Set(confirmed?.papers.filter(p => p.hasPdf).map(p => p.id));
-  const events = new Set(confirmed?.events.map(e => e.id));
   let migrated = 0;
   for (const bucket of FILE_BUCKETS) {
     const name = bucket === THUMBS ? 'events' : 'papers';
     for (const {id} of state[name]) {
-      if ((name === 'events' ? events : papers).has(id)) continue;
       const key = files[name]?.[id] ?? id;
       const value = await idbGet(bucket, key);
       if (value == null) continue;
-      await remotePut(bucket, id, value, true);
+      if (migration) {
+        if (!await migrateFile(migration.writer, bucket, id, value)) continue;
+      } else await remotePut(bucket, id, value, true);
       if (key !== id) await idbPut(bucket, id, value);
       migrated++;
     }

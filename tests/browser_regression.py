@@ -508,6 +508,377 @@ class Browser(unittest.TestCase):
         self.assertEqual(len(writes),1)
         self.check_first_library(p, {'incoming':content})
 
+    def ready_after_migration(self, p):
+        p.wait_for_function("st._remoteReady && !st._connecting && st.syncStatus==='synced'", timeout=12000)
+
+    def migration_mark(self, p, label):
+        p.evaluate("""async label=>{
+            const {newNote}=await import('/src/state/schema.js')
+            st.state.notes.push(newNote({id:label,paperId:'p',type:'highlight',quote:label,
+                color:'blue',anchor:{kind:'pdf',page:1,rects:[{x:.1,y:label==='a'?.2:.3,w:.15,h:.02}]}}))
+            st.save()
+            await st.flush()
+        }""",label)
+
+    def check_migration_reader(self, content, quotes, existing=False, translation=None):
+        state = self.disk()
+        files = self.data/'files'
+        papers = state['papers']
+        print(self._testMethodName, 'disk papers', len(papers), 'quotes',
+              [n['quote'] for n in state['notes']], flush=True)
+        self.assertEqual(len(papers),2 if existing else 1)
+        if existing:
+            self.assertEqual((files/'pdf/p').read_bytes(),pdf('other',3))
+            self.assertEqual(json.loads((files/'translations/p').read_text())['map'],{'a':'other'})
+            self.assertEqual(state['reviews']['p']['human']['summary'],'other')
+            self.assertEqual([n['text'] for n in state['notes'] if n['paperId']=='p'],['other'])
+        paper, = [row for row in papers if row['title']=='incoming']
+        key = paper['id']
+        self.assertTrue(paper['hasPdf'])
+        self.assertEqual((files/'pdf'/key).read_bytes(),content)
+        self.assertEqual(state['reviews'][key]['human']['summary'],'incoming')
+        notes = [n for n in state['notes'] if n['paperId']==key]
+        self.assertCountEqual([n['quote'] for n in notes], ['previous',*quotes])
+        self.assertEqual(len(state['notes']),len(notes)+int(existing))
+        if translation is not None:
+            self.assertEqual(json.loads((files/'translations'/key).read_text()),translation)
+        else:
+            self.assertEqual(json.loads((files/'translations'/key).read_text())['map'],{'a':'incoming'})
+        p = self.tab()
+        p.evaluate("location.hash='#/library'")
+        expect(p.locator('#view [data-open]')).to_have_count(len(papers))
+        p.locator(f'#view [data-open="{key}"]').click()
+        expect(p.locator('#pageTotal')).to_have_text('3')
+        expect(p.locator('.pdf-page[data-page="1"] canvas')).to_be_visible()
+        expect(p.locator('.pdf-hl.comment')).to_have_count(1)
+        expect(p.locator('.pdf-hl.hl-blue')).to_have_count(len(quotes))
+        if translation is not None:
+            expect(p.locator('#transBtn')).to_have_text('对照译文')
+            if p.locator('#transBtn').get_attribute('aria-pressed')!='true':
+                p.locator('#transBtn').click()
+            expect(p.locator('.zh-para').filter(has_text='新译文').first).to_be_visible()
+        p.evaluate('st.flush()')
+
+    def migration_tabs(self, scenario, existing=False):
+        a = self.page
+        if existing:
+            self.first_library(a,'other')
+            a.reload()
+            self.boot(a)
+            a = self.tab()
+        content = self.first_library(a)
+        ctx = a.context
+        status = self.base+'api/storage/status'
+        url = self.base+'api/storage/state'
+        ctx.route(status,lambda r:r.fulfill(status=404))
+        a.reload()
+        self.boot(a)
+        # A previous static session left an outbox. The two readers share the
+        # library but their writes must never reuse a (writer, sequence) pair.
+        a.evaluate('async()=>{st.save();await st.flush()}')
+        a.reload()
+        self.boot(a)
+        quotes = []
+        if scenario=='new-tab':
+            ctx.unroute(status)
+            b = self.tab(ctx)
+        else:
+            b = self.tab(ctx)
+            if scenario.startswith('503'):
+                ctx.route(url,lambda r:r.continue_() if r.request.method=='GET'
+                          else r.fulfill(status=503,json={}))
+            if scenario=='late':
+                b.route(status,lambda r:r.fulfill(status=404))
+            ctx.unroute(status)
+            if scenario.startswith('503'):
+                for p in (a,b):
+                    p.wait_for_function("st.syncStatus==='error' && !st._connecting")
+                self.migration_mark(a,'a')
+                quotes.append('a')
+                if scenario=='503-both':
+                    self.migration_mark(b,'b')
+                    quotes.append('b')
+                ctx.unroute(url)
+            if scenario=='late':
+                self.ready_after_migration(a)
+                self.assertFalse(b.evaluate('st._remoteReady'))
+                quotes.append(self.first_mouse_edit(b))
+                self.assertEqual(b.evaluate("st.state.notes.length"),2)
+                b.unroute(status)
+        for p in (a,b):
+            self.ready_after_migration(p)
+        self.check_migration_reader(content,quotes,existing)
+        for p in (a,b):
+            # Opening the reader journals a last-opened time as a normal write.
+            p.evaluate("location.hash='#/library'")
+            p.locator('#libSearch').wait_for()
+            p.evaluate('st.flush()')
+        for p in (a,b):
+            p.reload()
+            self.boot(p)
+            self.assertEqual(p.evaluate('st.state.notes.length'),1+len(quotes)+int(existing))
+            self.assertEqual(p.evaluate("async()=>(await (await import('/src/state/db.js')).dbPending()).length"),0)
+
+    def test_boundary_idle(self):
+        self.migration_tabs('idle')
+
+    def test_boundary_new_tab(self):
+        self.migration_tabs('new-tab')
+
+    def test_boundary_503_one(self):
+        self.migration_tabs('503-one')
+
+    def test_boundary_503_both(self):
+        self.migration_tabs('503-both')
+
+    def test_boundary_late(self):
+        self.migration_tabs('late')
+
+    def test_boundary_late_mapped(self):
+        self.migration_tabs('late',existing=True)
+
+    def file_migration(self, fault, initial, reload=False, existing=False, ui=False):
+        p=self.page
+        if existing:
+            self.first_library(p,'other')
+            p.reload()
+            self.boot(p)
+            p=self.tab()
+        content=self.first_library(p)
+        def write_translation(size):
+            return p.evaluate("""async size=>{
+                const db=await import('/src/state/db.js')
+                if(!size) return db.dbDeleteTranslation('p')
+                const {textKey}=await import('/src/domain/translate.js')
+                const map=Object.fromEntries(Array.from({length:size-1},(_,i)=>['k'+i,'译文'+i]))
+                map[textKey('incoming')]=size===38?'旧译文':'新译文'
+                const value={map,meta:{count:size}}
+                await db.dbPutTranslation('p',value)
+                return value
+            }""",size)
+        old=write_translation(initial)
+        url=self.base+'api/storage/state'
+        def fail(route):
+            if route.request.method=='GET':
+                return route.continue_()
+            if fault=='lost':
+                self.assertEqual(route.fetch().status,200)
+                return route.abort()
+            route.fulfill(status=503,json={})
+        p.route(url,fail)
+        p.reload()
+        self.boot(p)
+        self.assertEqual(p.evaluate('st.syncStatus'),'error')
+        self.assertEqual((self.data/'state.json').exists(),fault=='lost' or existing)
+        key=next(row['id'] for row in self.disk()['papers'] if row['title']=='incoming') if existing else 'p'
+        target=self.data/'files/translations'/key
+        if initial:
+            self.assertEqual(json.loads(target.read_text()),old)
+        else:
+            self.assertFalse(target.exists())
+        if ui:
+            latest=self.translate_during_retry(p,target)
+        else:
+            latest=write_translation(91)
+            # These are file-only changes, without a state save.
+            await_files="""async()=>{
+                const db=await import('/src/state/db.js')
+                await db.dbPutText('p',{pages:['fresh']})
+                await db.dbPutThumb('e',new Blob(['new-thumb']))
+            }"""
+            p.evaluate(await_files)
+        p.unroute(url)
+        if reload:
+            p.reload()
+            self.boot(p)
+            self.assertEqual(p.evaluate("st.syncStatus"),'synced')
+        self.ready_after_migration(p)
+        self.assertTrue(target.exists())
+        print(self._testMethodName,'translation local/disk',len(latest['map']),
+              len(json.loads(target.read_text())['map']),flush=True)
+        self.check_migration_reader(content,[],existing,latest)
+        if not ui:
+            self.assertEqual(json.loads((self.data/'files/texts'/key).read_text())['pages'],['fresh'])
+            event=next(e for e in self.disk()['events'] if e['paperId']==key)
+            self.assertEqual((self.data/'files/thumbs'/event['id']).read_text(),'new-thumb')
+
+    def test_boundary_503_file(self):
+        self.file_migration(503,38)
+
+    def test_boundary_503_refresh(self):
+        self.file_migration(503,38,reload=True)
+
+    def test_boundary_lost_new(self):
+        self.file_migration('lost',0)
+
+    def test_boundary_lost_continue(self):
+        self.file_migration('lost',38)
+
+    def test_boundary_lost_mapped(self):
+        self.file_migration('lost',38,existing=True)
+
+    def test_boundary_503_ui(self):
+        self.file_migration(503,0,ui=True)
+
+    def translate_during_retry(self,p,target):
+        p.evaluate("""async()=>{
+            const ai=st.state.settings.ai
+            ai.enabled=true;ai.provider='openai'
+            ai.providers.openai.apiKey='SYNTHETIC_ONLY'
+            ai.providers.openai.baseUrl=location.origin+'/mock'
+            st.save();await st.flush()
+            location.hash='#/read/p'
+        }""")
+        chunks=[]
+        def answer(route):
+            prompt=route.request.post_data_json['messages'][-1]['content']
+            count=int(prompt.split('下面 ')[1].split(' 段')[0])
+            translation='\n\n'.join(f'[{i+1}] 新译文 {len(chunks)}-{i}' for i in range(count))
+            chunks.append((route,translation))
+        p.route(self.base+'mock/chat/completions',answer)
+        expect(p.locator('#pageTotal')).to_have_text('3')
+        expect(p.locator('#transBtn')).to_have_text('全文翻译')
+        with p.expect_request('**/mock/chat/completions'):
+            p.locator('#transBtn').click()
+        def respond(route,translation):
+            data=json.dumps({'choices':[{'delta':{'content':translation}}]})
+            route.fulfill(content_type='text/event-stream',body='data: '+data+'\n\ndata: [DONE]\n\n')
+        def wait_chunk(index):
+            # Wait on a request, not on elapsed time.
+            if len(chunks)<=index:
+                with p.expect_request('**/mock/chat/completions'):
+                    pass
+            self.assertGreater(len(chunks),index)
+        wait_chunk(0)
+        respond(*chunks[0])
+        local="""async()=> (await (await import('/src/state/db.js')).dbGetTranslation('p'))"""
+        p.wait_for_function("async()=>!!(await (await import('/src/state/db.js')).dbGetTranslation('p'))")
+        partial=p.evaluate(local)
+        p.evaluate('st.resume()')
+        self.assertEqual(json.loads(target.read_text()),partial)
+        wait_chunk(1)
+        for chunk in chunks[1:]:
+            respond(*chunk)
+        expect(p.locator('#toasts')).to_contain_text('全文翻译完成')
+        latest=p.evaluate(local)
+        self.assertGreater(len(latest['map']),len(partial['map']))
+        print('UI partial/full',len(partial['map']),len(latest['map']),flush=True)
+        return latest
+
+    def test_boundary_three_tabs(self):
+        a=self.page
+        content=self.first_library(a)
+        status=self.base+'api/storage/status'
+        ctx=a.context
+        ctx.route(status,lambda r:r.fulfill(status=404))
+        a.reload()
+        self.boot(a)
+        b,c=self.tab(ctx),self.tab(ctx)
+        self.migration_mark(a,'a')
+        self.migration_mark(b,'b')
+        c.route(status,lambda r:r.fulfill(status=404))
+        ctx.unroute(status)
+        for p in (a,b):
+            self.ready_after_migration(p)
+        self.migration_mark(c,'c')
+        c.unroute(status)
+        self.ready_after_migration(c)
+        self.check_migration_reader(content,['a','b','c'])
+
+    def test_boundary_lost_then_deleted(self):
+        p=self.page
+        self.first_library(p)
+        url=self.base+'api/storage/state'
+        def lost(route):
+            if route.request.method=='GET':
+                return route.continue_()
+            self.assertEqual(route.fetch().status,200)
+            route.abort()
+        p.route(url,lost)
+        p.reload()
+        self.boot(p)
+        self.assertEqual(p.evaluate('st.syncStatus'),'error')
+        p.route(self.base+'api/storage/status',lambda r:r.fulfill(status=404))
+        self.assertTrue(self.delete(self.tab()))
+        self.migration_mark(p,'b')
+        p.unroute(url)
+        p.unroute(self.base+'api/storage/status')
+        p.reload()
+        self.boot(p)
+        self.ready_after_migration(p)
+        self.assertFalse(any(row['id']=='p' for row in self.disk()['papers']))
+        self.assertFalse((self.data/'files/pdf/p').exists())
+        self.assertTrue(any(c['path']=='notes.b' for c in self.disk()['syncConflicts']))
+
+    def test_boundary_version_conflict(self):
+        p=self.page
+        self.first_library(p)
+        url=self.base+'api/storage/state'
+        p.route(url,lambda r:r.continue_() if r.request.method=='GET' else r.fulfill(status=503,json={}))
+        p.reload()
+        self.boot(p)
+        self.assertEqual(p.evaluate('st.syncStatus'),'error')
+        target=self.data/'files/translations/p'
+        self.assertEqual(json.loads(target.read_text())['map']['a'],'incoming')
+        other=self.tab()
+        other.evaluate("""async()=>{
+            const db=await import('/src/state/db.js')
+            await db.dbPutTranslation('p',{map:{a:'external'}})
+        }""")
+        p.evaluate("""async()=>{
+            const db=await import('/src/state/db.js')
+            await db.dbPutTranslation('p',{map:{a:'local'}})
+        }""")
+        p.unroute(url)
+        with p.expect_response('**/api/storage/files/translations/p') as updated:
+            p.evaluate('st.resume()')
+        self.assertEqual(updated.value.status,412)
+        self.assertEqual(p.evaluate('st.syncStatus'),'error')
+        self.assertEqual(json.loads(target.read_text())['map']['a'],'external')
+        self.assertEqual(p.evaluate("""async()=>
+            (await (await import('/src/state/db.js')).dbGetTranslation('p')).map.a"""),'local')
+
+    def test_boundary_secret_isolation(self):
+        p=self.page
+        self.first_library(p)
+        p.evaluate("""()=>localStorage.setItem('paper-reading-keys-v2',
+            JSON.stringify({openai:{apiKey:'SYNTHETIC_ONLY_MIGRATION'}}))""")
+        url=self.base+'api/storage/state'
+        p.route(url,lambda r:r.continue_() if r.request.method=='GET' else r.fulfill(status=503,json={}))
+        p.reload()
+        self.boot(p)
+        self.assertEqual(p.evaluate('st.syncStatus'),'error')
+        self.migration_mark(p,'a')
+        def audit():
+            return p.evaluate("""async()=>{
+                const marker='SYNTHETIC_ONLY_MIGRATION'
+                const {DB_NAME,dbPending,dbRecovery}=await import('/src/state/db.js')
+                const read=r=>new Promise((ok,fail)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>fail(r.error)})
+                const db=await read(indexedDB.open(DB_NAME))
+                const stores=[...db.objectStoreNames]
+                const values=await Promise.all(stores.map(n=>read(db.transaction(n).objectStore(n).getAll())))
+                db.close()
+                const backup=(await import('/src/domain/export.js')).exportJSON(st.state)
+                return {keys:Object.keys(localStorage).filter(k=>localStorage.getItem(k).includes(marker)),
+                    database:JSON.stringify(values).includes(marker),backup:backup.includes(marker),
+                    checkpoint:(await dbPending()).some(e=>!!e.migration),recovery:!!(await dbRecovery())}
+            }""")
+        safe={'keys':['paper-reading-keys-v2'],'database':False,'backup':False}
+        self.assertEqual(audit(),dict(safe,checkpoint=True,recovery=False))
+        p.unroute(url)
+        p.evaluate('st.resume()')
+        self.ready_after_migration(p)
+        p.route(url,lambda r:r.fulfill(status=412,json={}) if r.request.method=='PUT' else r.continue_())
+        self.assertFalse(self.delete(p))
+        self.assertEqual(audit(),dict(safe,checkpoint=False,recovery=True))
+        p.evaluate("location.hash='#/settings'")
+        for button in ('#exportJson','#exportRecovery'):
+            with p.expect_download() as event:
+                p.locator(button).click()
+            self.assertNotIn('SYNTHETIC_ONLY_MIGRATION',event.value.path().read_text())
+        self.assertFalse(any(b'SYNTHETIC_ONLY_MIGRATION' in f.read_bytes()
+                            for f in self.data.rglob('*') if f.is_file()))
+
     def test_migration(self):
         for i,p in enumerate((self.page, self.tab())):
             p.evaluate("""async i=>{

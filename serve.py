@@ -310,6 +310,17 @@ class Handler(SimpleHTTPRequestHandler):
                     if self.headers.get('If-None-Match') == '*' and target.exists():
                         self._send_json(HTTPStatus.PRECONDITION_FAILED, {'ok': False, 'error': 'file_exists'})
                         return
+                    # A migration may replace only the exact file version it uploaded.
+                    match = self.headers.get('If-Match')
+                    if match is not None:
+                        digest = hashlib.sha256()
+                        if target.exists():
+                            with target.open('rb') as prior:
+                                for block in iter(lambda: prior.read(1024 * 1024), b''):
+                                    digest.update(block)
+                        if not target.exists() or match != '"' + digest.hexdigest() + '"':
+                            self._send_json(HTTPStatus.PRECONDITION_FAILED, {'ok': False, 'error': 'file_changed'})
+                            return
                     size = atomic_write(target, self._body_chunks())
                 self._send_json(HTTPStatus.OK, {'ok': True, 'bucket': bucket, 'key': key, 'size': size})
             else:

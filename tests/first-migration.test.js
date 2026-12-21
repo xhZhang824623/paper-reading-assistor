@@ -216,3 +216,54 @@ test('N1 first PUT loses its precondition to an independent library during uploa
   assert.deepEqual(server.state.notes.filter(n => n.paperId === incoming).map(n => n.text).sort(), ['highlight','mine']);
   assert.deepEqual(server.state.notes.filter(n => n.paperId === 'p').map(n => n.text), ['theirs']);
 });
+
+async function newTab() {
+  const { store: tab } = await import('../src/state/store.js?tab=' + Math.random());
+  await tab.init();
+  return tab;
+}
+
+async function highlight(tab, id) {
+  tab.state.notes.push(newNote({ id, paperId: 'p', text: id }));
+  tab.save();
+  await tab.flush();
+}
+
+for (const scenario of ['idle', 'new-tab', '503-one', '503-both', 'late']) {
+  test('N1 multi-tab first connection ' + scenario, async t => {
+    const server = directory(t);
+    browser(library());
+    server.available = false;
+    const seed = await newTab();
+    seed.save();
+    await seed.flush();
+    const a = await newTab();
+    if (scenario === 'new-tab') server.available = true;
+    const b = await newTab();
+    server.available = true;
+    const expected = ['mine'];
+    if (scenario.startsWith('503')) {
+      for (const tab of [a,b]) {
+        server.fail = 503;
+        await tab.resume();
+        assert.equal(tab.syncStatus, 'error');
+      }
+      await highlight(a, 'a');
+      expected.push('a');
+      if (scenario === '503-both') {
+        await highlight(b, 'b');
+        expected.push('b');
+      }
+    }
+    await a.resume();
+    if (scenario === 'late') {
+      await highlight(b, 'late');
+      expected.push('late');
+    }
+    if (scenario !== 'new-tab') await b.resume();
+    assert.deepEqual(server.state.papers.map(p => p.id), ['p']);
+    assert.deepEqual(server.state.notes.map(n => n.text).sort(), expected.sort());
+    assert.notEqual(a._writer, b._writer);
+    if (expected.length === 1) assert.equal(server.count, 1);
+  });
+}

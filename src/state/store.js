@@ -13,6 +13,7 @@ import {
   dbGetAppStateWithMeta,
   dbPutAppState,
   dbMigrateLocalFilesToServer, dbPending, dbAcknowledge, dbSaveRecovery, dbStageMigration,
+  dbMigrationReceipt, dbSaveMigrationReceipt, dbFileRevision, dbFlushLocalFiles,
 } from './db.js';
 
 export const KEY_V2 = 'paper-reading-v2';
@@ -289,9 +290,38 @@ async function stageMigration(entry) {
   storage.setItem(PENDING + entry.writer, JSON.stringify(entry));
 }
 
+const MIGRATION_RECEIPT = 'paper-reading-migration-receipt';
+
+async function migrationReceipt(remote) {
+  const receipt = hasIndexedDB() ? await dbMigrationReceipt()
+    : JSON.parse(getLocalStorage()?.getItem(MIGRATION_RECEIPT) || 'null');
+  if (receipt && remote.state?.syncApplied?.[receipt.writer] >= receipt.seq) return receipt;
+}
+
+async function rememberMigration({ writer, seq, migration }) {
+  const receipt = { writer, seq, renames: migration.renames, covered: migration.covered };
+  if (hasIndexedDB()) await dbSaveMigrationReceipt(receipt);
+  else getLocalStorage()?.setItem(MIGRATION_RECEIPT, JSON.stringify(receipt));
+}
+
+// Each tab journals its own delta relative to its starting library. Older
+// versions only stored whole snapshots, already reflected in the live cache.
+function mergeUnlinked(snapshot, changes) {
+  const interrupted = new Map(snapshot.events.filter(e => e.status === 'error').map(e => [e.id, e]));
+  for (const entry of changes) {
+    if (!entry.tabBase) continue;
+    // An older queued snapshot must not restart a stream interrupted on load.
+    const events = entry.state.events.map(e =>
+      e.status === 'streaming' && interrupted.has(e.id) ? interrupted.get(e.id) : e);
+    snapshot = reconcile(entry.base, { ...entry.state, events }, snapshot);
+  }
+  return snapshot;
+}
+
 async function migrateLibrary(changes, checkpoint, snapshot, remote) {
   const covered = Object.fromEntries(changes.map(e => [e.writer, e.seq]));
   if (!checkpoint) {
+    snapshot = mergeUnlinked(snapshot, changes);
     // Preserve the existing receipt for an imported legacy backup. Static
     // sessions already have a durable writer ID independent of normalization.
     const writer = changes.length ? 'migration-' + changes[0].writer
@@ -300,23 +330,60 @@ async function migrateLibrary(changes, checkpoint, snapshot, remote) {
       state: snapshot, base: emptyState(), staticFiles: true };
   }
   remote = await publish(checkpoint, remote);
-  if (changes.some(e => e.seq > (checkpoint.migration.covered[e.writer] || 0))) {
+  const later = changes.filter(e => e.seq > (checkpoint.migration.covered[e.writer] || 0));
+  if (later.length) {
     // The first write is now confirmed. Later changes are a three-way update
     // against its locally contributed rows, never a second independent import.
     const { renames } = checkpoint.migration;
     const base = remapMigration(checkpoint.state, renames).state;
+    const oldSnapshot = later.findLast(e => !e.tabBase)?.state;
+    snapshot = mergeUnlinked(oldSnapshot || checkpoint.state, later);
     checkpoint = { ...checkpoint, seq: checkpoint.seq + 1, at: Date.now(),
       state: snapshot, base, migration: { covered, renames } };
     remote = await publish(checkpoint, remote);
   }
+  if (checkpoint.migration.renames) await rememberMigration(checkpoint);
   return { remote, checkpoint };
+}
+
+// A sibling tab already confirmed the import. Rebase its remaining siblings'
+// edits using their own writer IDs, preserving the original collision map.
+async function followMigration(receipt, changes, remote, snapshot) {
+  const later = changes.filter(e => e.seq > (receipt.covered[e.writer] || 0));
+  if (!later.length && snapshot) await resumeFiles(receipt, snapshot, remote.state);
+  for (const entry of later) {
+    const { state } = await resumeFiles(receipt, entry.state, remote.state, entry.base);
+    const base = remapMigration(entry.base, receipt.renames).state;
+    remote = await publish({ ...entry, base, state, staticFiles: false }, remote);
+  }
+  return remote;
+}
+
+// A state receipt can predate a translation batch. Upload for surviving
+// rows and new local rows, never for records deleted by another client.
+async function resumeFiles({ writer, renames }, snapshot, directory, base) {
+  const mapped = remapMigration(snapshot, renames);
+  const uploads = {};
+  for (const name of ['papers', 'events']) {
+    const existing = new Set(directory[name].map(row => row.id));
+    const before = base && new Set(base[name].map(row => row.id));
+    uploads[name] = mapped.state[name].filter(row =>
+      existing.has(row.id) || (before && !before.has(mapped.files[name][row.id])));
+  }
+  await dbMigrateLocalFilesToServer(uploads, mapped.files, { writer });
+  return mapped;
 }
 
 // Re-read after a failed compare-and-swap. Receipts make an ambiguous
 // response safe to retry, even if the user has since deleted migrated rows.
 async function publish(entry, remote) {
   for (let i = 0; i < 4; i++) {
-    if (remote.state?.syncApplied?.[entry.writer] >= entry.seq) return remote;
+    if (remote.state?.syncApplied?.[entry.writer] >= entry.seq) {
+      if (entry.migration?.renames) {
+        await resumeFiles({ writer: entry.writer, renames: entry.migration.renames }, entry.state, remote.state);
+      }
+      return remote;
+    }
     let local = entry.state, files;
     if (entry.migration) {
       if (entry.seq === 1) {
@@ -325,10 +392,7 @@ async function publish(entry, remote) {
       await stageMigration(entry);
       ({ state: local, files } = remapMigration(local, entry.migration.renames));
     }
-    if (entry.staticFiles) {
-      const confirmed = entry.migration && entry.seq > 1 ? entry.base : null;
-      await dbMigrateLocalFilesToServer(local, files, confirmed);
-    }
+    if (entry.staticFiles) await dbMigrateLocalFilesToServer(local, files, entry.migration && entry);
     const state = reconcile(entry.base, local, remote.state);
     state.syncApplied = { ...state.syncApplied, [entry.writer]: entry.seq };
     try {
@@ -389,6 +453,7 @@ export const store = {
     clearTimeout(this._saveTimer);
     clearTimeout(this._retryTimer);
     this._writer = uid();
+    this._revision = 0;
     this._initializing = true;
     this._pending = null;
     this._retryDelay = 1500;
@@ -418,7 +483,7 @@ export const store = {
       }
       if (idb.error) throw idb.error;
       this._linked = !!(useIdb ? idb.linked : local.linked);
-      this._base = this._linked ? stripApiKeys(this.state) : emptyState();
+      this._base = stripApiKeys(this.state);
       this._rememberKeys();
       if (status) {
         // The live graph still uses browser IDs until the remapped library is
@@ -426,15 +491,6 @@ export const store = {
         if (!this._linked && hasMeaningfulUserData(this.state)) setDbStorageMode('indexeddb');
         await this._connect();
       } else {
-        // Continue the browser's pending writer across interrupted answers and
-        // other normalization changes. A checkpoint has its own immutable ID.
-        if (!this._linked) {
-          const prev = (await pendingEntries()).findLast(e => e.legacy && !e.migration);
-          if (prev) {
-            this._writer = prev.writer;
-            this._revision = prev.seq;
-          }
-        }
         await this._cache(stripApiKeys(this.state));
         this._synced();
         this._retry();
@@ -496,16 +552,30 @@ export const store = {
   },
 
   async _connect() {
+    // Only one tab may choose the first checkpoint / mapping and consume
+    // the shared outbox at a time. Re-read both after acquiring the lock.
+    const locks = globalThis.navigator?.locks;
+    if (locks) return locks.request('paper-reading-connect', () => this._connectLocked());
+    return this._connectLocked();
+  },
+
+  async _connectLocked() {
     await this._idbWritePromise;
     let remote = await readRemoteState();
     const revision = this._revision;
+    const fileRevision = dbFileRevision();
     const pending = await pendingEntries();
     const entries = pending.filter(e => !e.migration);
     const changes = entries.filter(e => e.legacy);
     const snapshot = stripApiKeys(this.state);
     let checkpoint = pending.find(e => e.migration);
     if (checkpoint || changes.length || (!this._linked && hasMeaningfulUserData(snapshot))) {
-      ({ remote, checkpoint } = await migrateLibrary(changes, checkpoint, snapshot, remote));
+      const receipt = !checkpoint && await migrationReceipt(remote);
+      if (receipt) {
+        remote = await followMigration(receipt, changes, remote, this._linked ? null : snapshot);
+      } else {
+        ({ remote, checkpoint } = await migrateLibrary(changes, checkpoint, snapshot, remote));
+      }
       this.loadInfo.migratedToDropbox = true;
     }
     for (const entry of entries) {
@@ -513,7 +583,8 @@ export const store = {
       remote = await publish(entry, remote);
       if (entry.staticFiles) this.loadInfo.migratedToDropbox = true;
     }
-    if (this._revision !== revision) return this._connect();
+    await dbFlushLocalFiles();
+    if (this._revision !== revision || dbFileRevision() !== fileRevision) return this._connectLocked();
     this._remoteReady = true;
     this._linked = true;
     this._pending = null;
@@ -535,7 +606,7 @@ export const store = {
   _entry(state) {
     return { writer: this._writer ||= uid(), seq: ++this._revision, at: Date.now(),
       state, base: this._base || emptyState(), etag: this._etag,
-      staticFiles: !this._linked || this.storageMode !== 'dropbox-local', legacy: !this._linked };
+      tabBase: !this._linked, staticFiles: !this._linked || this.storageMode !== 'dropbox-local', legacy: !this._linked };
   },
 
   // Callers that announce success must await durable, or use commit() for a
