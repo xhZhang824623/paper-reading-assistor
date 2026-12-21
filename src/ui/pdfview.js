@@ -38,7 +38,7 @@ export class PdfView {
     this.observer = null;
   }
 
-  async load(blob, { zoom = 'auto', page = 1, scrollTop = null } = {}) {
+  async load(blob, { zoom = 'auto', page = 1, fraction = null } = {}) {
     const data = await blob.arrayBuffer();
     if (this.destroyed) return;
     this.loadingTask = pdfjsLib.getDocument({ data });
@@ -84,8 +84,7 @@ export class PdfView {
       if (this.zoom === 'auto') { clearTimeout(this._roT); this._roT = setTimeout(() => { if (!this.destroyed) this._relayout(); }, 120); }
     });
     this.ro.observe(this.container);
-    if (scrollTop != null && scrollTop > 0) this.container.scrollTop = scrollTop;
-    else if (page > 1) this.goTo(page);
+    this.restorePosition(page, fraction);
     this._trackPage();
     this._scheduleRecycle();
   }
@@ -114,14 +113,23 @@ export class PdfView {
 
   // Translation rows may be taller than the original. Keep the same point on the
   // current page when switching layouts, even if earlier rows change height.
-  _readingPoint() {
+  readingPoint() {
     const page = this.pages[this.current - 1];
     if (!page) return null;
     const offset = this.container.scrollTop + this.container.clientHeight * 0.4 - page.el.offsetTop;
     return { page, fraction: Math.min(1, Math.max(0, offset / page.el.offsetHeight)) };
   }
 
-  _relayout(point = this._readingPoint()) {
+  restorePosition(page, fraction) {
+    const p = this.pages[page - 1];
+    if (!p) return;
+    this.current = page;
+    if (!Number.isFinite(fraction)) this.goTo(page);
+    else this.container.scrollTop = p.el.offsetTop + p.el.offsetHeight * Math.min(1, Math.max(0, fraction))
+      - this.container.clientHeight * 0.4;
+  }
+
+  _relayout(point = this.readingPoint()) {
     for (const p of this.pages) this._clearPage(p);
     this._applyScale();
     if (this.side) this.refreshSide();
@@ -347,7 +355,7 @@ export class PdfView {
   showSide(on) {
     on = !!on;
     if (on === this.side) { if (on) this.refreshSide(); return; }
-    const point = this._readingPoint();
+    const point = this.readingPoint();
     this.side = on;
     if (this.wrap) this.wrap.classList.toggle('with-side', on);
     for (const p of this.pages) p.side.hidden = !on;

@@ -173,10 +173,11 @@ async function showDoc() {
     }
     pager.hidden = false;
     const pos = paper.readerPos || {};
+    R.restoring = true;
     R.pdf = new PdfView(doc, { onPageChange: n => { $('#pageInput').value = n; R.assistant.updateContext(); savePosition(); } });
     const pdf = R.pdf;
     try {
-      await pdf.load(blob, { zoom: pos.zoom || 'auto', page: pos.page || 1, scrollTop: pos.scrollTop });
+      await pdf.load(blob, { zoom: pos.zoom || 'auto', page: pos.page || 1, fraction: pos.fraction });
     } catch (err) {
       if (R?.pdf !== pdf) return;
       console.error(err);
@@ -198,8 +199,16 @@ async function showDoc() {
     updateTransBar();
     if (Object.keys(R.tr.map).length) {
       // Parse all pages in the background so the saved translation can be matched and shown.
-      pdfParagraphs().then(() => { if (!R || R.paper !== paper || !R.pdf) return; if (paper.showTranslation && coverage() > 0) R.pdf.showSide(true); updateTransBar(); });
+      try {
+        await pdfParagraphs();
+        if (R?.pdf !== pdf) return;
+        if (paper.showTranslation && coverage() > 0) pdf.showSide(true);
+        updateTransBar();
+      } catch (error) { console.warn('译文排版失败', error); }
     }
+    if (R?.pdf !== pdf) return;
+    pdf.restorePosition(pos.page || 1, pos.fraction);
+    R.restoring = false;
   } else {
     doc.className = 'doc text-mode';
     pager.hidden = true;
@@ -1154,11 +1163,18 @@ async function endReading() {
 
 // ---------- position persistence ----------
 const savePosition = debounce(() => {
-  if (!R) return;
+  if (!R || R.restoring) return;
   const doc = $('#doc');
   if (!doc) return;
   const pos = R.paper.readerPos || (R.paper.readerPos = {});
-  if (R.view === 'pdf' && R.pdf) { pos.page = R.pdf.current; pos.scrollTop = doc.scrollTop; pos.zoom = R.pdf.zoom; }
+  if (R.view === 'pdf' && R.pdf) {
+    const point = R.pdf.readingPoint();
+    if (!point) return;
+    pos.page = point.page.num;
+    pos.fraction = point.fraction;
+    delete pos.scrollTop;
+    pos.zoom = R.pdf.zoom;
+  }
   else pos.textScroll = doc.scrollTop;
   touchSession(store.state, R.paper.id);
   store.save();

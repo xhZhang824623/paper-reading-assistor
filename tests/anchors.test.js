@@ -109,3 +109,13 @@ test('PDF search counts repeated occurrences and joins words across line breaks'
   assert.equal(hits[1].rect.y, 92 / 800);
   assert.deepEqual(searchPage(pg, ' '), []);
 });
+
+test('LNCS wrapped page numbers do not start or replace references', async () => {
+  const {findBibEntries} = await import('../src/domain/anchors.js');
+  const lines = ['References','1. Alpha, A.: One. pp. 233–','241. Springer, Cham','2. Beta, B.: Two. pp. 1–','2. Springer, Cham (2016)','3. Gamma, C.: Three.']
+    .map((text,i)=>({text, x:[2,4].includes(i)?60:40,y:i*12,h:10,w:200}));
+  const entries=findBibEntries([{page:1,width:500,height:600,lines}],[1,2,3,241]);
+  assert.deepEqual(entries.map(x=>x.num),[1,2,3]);
+  assert.match(entries[0].text,/241\. Springer/);
+  assert.match(entries[1].text,/Beta.*2\. Springer/);
+});

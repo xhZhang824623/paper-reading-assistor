@@ -277,7 +277,17 @@ export function mountAssistant(root, ctx) {
     if (b.dataset.stop) { const c = state.controllers.get(b.dataset.stop); if (c) c.abort(); }
     if (b.dataset.retry) {
       const ev = s.events.find(x => x.id === b.dataset.retry);
-      if (ev) { s.events = s.events.filter(x => x.id !== ev.id); store.save(); runAction(ev.action, ev.anchor || ev.quote ? { quote: ev.quote, anchor: ev.anchor, context: '' } : null, { question: ev.question, parentId: ev.parentId, retryPage: ev.scope === 'page' ? ev.anchor?.page : null }); }
+      if (ev) {
+        const selection = ev.quote ? { quote: ev.quote, anchor: ev.anchor, context: ev.selectionContext || '' } : null;
+        // Before page scope existed, unquoted questions used the whole paper.
+        const retryScope = ev.scope === 'page' ? 'page' : selection ? 'selection' : 'paper';
+        s.events = s.events.filter(x => x.id !== ev.id);
+        runAction(ev.action, selection, {
+          question: ev.question, parentId: ev.parentId, retryScope,
+          retryPage: retryScope === 'page' ? ev.anchor?.page : null,
+          continuation: !!ev.continuation,
+        });
+      }
     }
     if (b.dataset.del) {
       if (await confirmDialog({ title: '删除这条记录？', message: '回答和你的反馈都会删除。', confirmText: '删除', danger: true })) { s.events = s.events.filter(x => x.id !== b.dataset.del); store.save(); refresh(); }
@@ -366,17 +376,19 @@ export function mountAssistant(root, ctx) {
   }
 
   // Runs translate / explain / summarize / ask. sel = {quote, anchor, context} or null.
-  async function runAction(action, sel, { question = '', parentId = null, onUpdate = null, continuation = false, images = [], imageAnchor = null, imageMode = null, pageText = '', thumb = null, retryPage = null } = {}) {
+  async function runAction(action, sel, { question = '', parentId = null, onUpdate = null, continuation = false, images = [], imageAnchor = null, imageMode = null, pageText = '', thumb = null, retryPage = null, retryScope = null } = {}) {
     const p = paper();
     const s = store.state;
     const session = activeSession(s, p.id);
-    const usePageScope = !images.length && !(sel && sel.quote) && action === 'ask' && (retryPage || state.askScope === 'page') && canUsePageScope();
+    const usePageScope = !images.length && !(sel && sel.quote) && action === 'ask' && (retryScope ? retryScope === 'page' : state.askScope === 'page' && canUsePageScope());
     const initialScope = images.length && imageAnchor ? 'image' : sel && sel.quote ? 'selection' : usePageScope ? 'page' : 'paper';
     const ev = newEvent({
       paperId: p.id,
       sessionId: session ? session.id : null,
       action,
       scope: initialScope,
+      selectionContext: sel?.context || '',
+      continuation,
       quote: sel ? sel.quoteClean || sel.quote || '' : '',
       anchor: imageAnchor || (sel ? sel.anchor || null : null),
       question,

@@ -314,6 +314,7 @@ export function findBibEntries(pagesData, nums) {
   // number. A prose sentence near the start of a paper can also begin with [n].
   const entries = new Map();
   let entry;
+  let lastNumber = 0, entryX = null;
   const startRow = heading < 0 ? Math.floor(rows.length / 2) : heading + 1;
   for (let i = startRow; i < rows.length; i++) {
     const { pg, line, text } = rows[i];
@@ -323,10 +324,23 @@ export function findBibEntries(pagesData, nums) {
       entry = null;
       continue;
     }
-    const start = /^\[\s*(\d{1,3})\s*\]/.exec(text)
+    let start = /^\[\s*(\d{1,3})\s*\]/.exec(text)
       || (heading >= 0 && /^(\d{1,3})\.\s+[A-Z\u4e00-\u9fff“"']/.exec(text));
+    if (start && !text.startsWith('[')) {
+      const next = Number(start[1]);
+      const indent = line.x - entryX;
+      // LNCS page ranges often wrap immediately before "241. Springer".
+      // The continuation may even look like the next sequential number.
+      if ((lastNumber && next !== lastNumber + 1)
+          || (entryX != null && indent > (line.h || 10) * 0.7 && indent < pg.width * 0.25)
+          || /^\d+\.\s+(?:Springer|Cham|Elsevier|IEEE|ACM)\b/i.test(text) && /[–—-]\s*$/.test(rows[i-1]?.text || '')) {
+        start = null;
+      }
+    }
     if (start) {
       const num = Number(start[1]);
+      lastNumber = num;
+      entryX = line.x;
       entry = null;
       if (nums.includes(num)) {
         entry = { num, text, page: pg.page, rect: normRect(line, pg.width, pg.height) };
