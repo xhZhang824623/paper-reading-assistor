@@ -436,7 +436,12 @@ test('store & db integration: Node graceful degradation, local key isolation, mi
     const loadedTr = await dbGetTranslation('p-local-1');
     assert.deepEqual(loadedTr, { map: { p1: '第一段译文' }, meta: { model: 'deepseek-flash' } });
 
-    await dbDeletePaperFiles('p-local-1');
+    await assert.rejects(dbDeletePaperFiles('p-local-1'), /HTTP 409/);
+    assert.ok(await dbGet('p-local-1'));
+    const deletionTag = await store.commit(s => { s.papers = []; });
+    await assert.rejects(dbDeletePaperFiles('p-local-1', '"stale"'), /HTTP 412/);
+    assert.ok(await dbGet('p-local-1'));
+    await dbDeletePaperFiles('p-local-1', deletionTag);
     assert.equal(await dbGet('p-local-1'), undefined);
     assert.equal(await dbGetTranslation('p-local-1'), undefined);
 

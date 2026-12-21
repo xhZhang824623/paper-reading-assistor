@@ -366,21 +366,21 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 with STATE_LOCK:
                     match = self.headers.get('If-Match')
-                    if match:
-                        state_file = DATA_DIR / 'state.json'
-                        raw = state_file.read_bytes() if state_file.is_file() else b''
-                        if not raw or state_etag(raw) != match:
-                            self._send_json(HTTPStatus.PRECONDITION_FAILED, {'ok': False, 'error': 'state_changed'})
-                            return
-                        state = json.loads(raw)
-                        rows = state.get('events' if bucket == 'thumbs' else 'papers', [])
-                        if any(row.get('id') == key and (bucket != 'translations' or row.get('showTranslation')
-                                                       or not self.headers.get('X-Clear-Translation'))
-                               for row in rows):
-                            self._send_json(HTTPStatus.CONFLICT, {'ok': False, 'error': 'still_referenced'})
-                            return
+                    state_file = DATA_DIR / 'state.json'
+                    if state_file.is_symlink():
+                        raise OSError('Invalid state.json path')
+                    raw = state_file.read_bytes() if state_file.is_file() else b''
+                    if match and (not raw or state_etag(raw) != match):
+                        self._send_json(HTTPStatus.PRECONDITION_FAILED, {'ok': False, 'error': 'state_changed'})
+                        return
+                    state = json.loads(raw) if raw else {}
+                    rows = state.get('events' if bucket == 'thumbs' else 'papers', [])
+                    clearing = bucket == 'translations' and match and self.headers.get('X-Clear-Translation')
+                    if any(row.get('id') == key and (not clearing or row.get('showTranslation')) for row in rows):
+                        self._send_json(HTTPStatus.CONFLICT, {'ok': False, 'error': 'still_referenced'})
+                        return
                     target.unlink(missing_ok=True)
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {
                     'ok': False,
                     'error': 'delete_failed',
