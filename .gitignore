@@ -9,3 +9,5 @@ __pycache__/
 # never commit keys or local overrides
 *.env.local
 .env
+# local Dropbox-synced user data (PDFs, notes, state — never commit to public repo)
+/data/

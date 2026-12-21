@@ -1,21 +1,59 @@
-// IndexedDB storage. Same database as v1 so existing files stay readable.
-// Stores: pdf (blobs by paper id), thumbs (figure crops by event id), texts (extracted page texts
-// by paper id), translations (paragraph translations by paper id).
-const DB_NAME = 'paper-reading-files';
+// Dual-mode file & app-state storage:
+// - 'dropbox-local' mode: reads/writes `/api/storage/files/<bucket>/<key>` (falling back to IndexedDB on network errors).
+// - 'indexeddb' mode: stores files and full `app_state` in browser IndexedDB (DB version 4, no 5 MB cap).
+export const DB_NAME = 'paper-reading-files';
+export const DB_VERSION = 4;
+
 const STORE = 'pdf';
 const THUMBS = 'thumbs';
 const TEXTS = 'texts';
 const TRANSLATIONS = 'translations';
+export const APP_STATE = 'app_state';
+
+const APP_STATE_KEY = 'paper-reading-v2';
+const APP_STATE_META_KEY = 'paper-reading-meta';
+export const FILE_BUCKETS = [STORE, THUMBS, TEXTS, TRANSLATIONS];
+const VALID_KEY_RE = /^[A-Za-z0-9._-]+$/;
+
+let storageMode = 'indexeddb';
+let apiBase = '';
+
+export function hasIndexedDB() {
+  try {
+    return typeof globalThis.indexedDB !== 'undefined' && Boolean(globalThis.indexedDB);
+  } catch {
+    return false;
+  }
+}
+
+export function setDbStorageMode(mode) {
+  storageMode = mode === 'dropbox-local' ? 'dropbox-local' : 'indexeddb';
+}
+
+export function getDbStorageMode() {
+  return storageMode;
+}
+
+export function setDbApiBase(base) {
+  apiBase = String(base || '').replace(/\/+$/, '');
+}
 
 function open() {
+  if (!hasIndexedDB()) return Promise.reject(new Error('IndexedDB 不可用'));
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 3);
+    const req = globalThis.indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
-      for (const name of [STORE, THUMBS, TEXTS, TRANSLATIONS]) if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name);
+      for (const name of [...FILE_BUCKETS, APP_STATE]) {
+        if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name);
+      }
     };
-    req.onsuccess = () => resolve(req.result);
+    let blocked = false;
+    req.onsuccess = () => {
+      if (blocked) req.result.close();
+      else resolve(req.result);
+    };
     req.onerror = () => reject(req.error || new Error('IndexedDB 打开失败'));
-    req.onblocked = () => reject(new Error('IndexedDB 被其他标签页占用'));
+    req.onblocked = () => { blocked = true; reject(new Error('IndexedDB 被其他标签页占用')); };
   });
 }
 
@@ -27,7 +65,7 @@ async function withStore(mode, fn, name = STORE) {
       const store = tx.objectStore(name);
       let result;
       try { result = fn(store); } catch (err) { reject(err); return; }
-      tx.oncomplete = () => resolve(result && 'result' in result ? result.result : result);
+      tx.oncomplete = () => resolve(typeof result === 'function' ? result() : result?.result);
       tx.onerror = () => reject(tx.error || new Error('IndexedDB 事务失败'));
       tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务中止'));
     });
@@ -36,27 +74,136 @@ async function withStore(mode, fn, name = STORE) {
   }
 }
 
-export const dbPut = (id, blob) => withStore('readwrite', s => s.put(blob, id));
-export const dbGet = id => withStore('readonly', s => s.get(id));
-export const dbDelete = id => withStore('readwrite', s => s.delete(id));
-export const dbKeys = () => withStore('readonly', s => s.getAllKeys());
+const idbPut = (bucket, id, val) => withStore('readwrite', s => s.put(val, id), bucket);
+const idbGet = (bucket, id) => withStore('readonly', s => s.get(id), bucket);
+const idbDelete = (bucket, id) => withStore('readwrite', s => s.delete(id), bucket);
+const idbKeys = bucket => withStore('readonly', s => s.getAllKeys(), bucket);
+
+function fileUrl(bucket, id) {
+  const key = String(id);
+  if (!VALID_KEY_RE.test(key) || key === '.' || key.includes('..')) {
+    throw new Error('无效的本地文件标识');
+  }
+  return `${apiBase}/api/storage/files/${bucket}/${key}`;
+}
+
+function isBinary(bucket) {
+  return bucket === STORE || bucket === THUMBS;
+}
+
+async function remotePut(bucket, id, value) {
+  const binary = isBinary(bucket);
+  const res = await fetch(fileUrl(bucket, id), {
+    method: 'PUT',
+    headers: { 'Content-Type': binary ? 'application/octet-stream' : 'application/json; charset=utf-8' },
+    body: binary ? value : JSON.stringify(value),
+  });
+  if (!res.ok) throw new Error(`本地目录文件写入失败（HTTP ${res.status}）`);
+}
+
+async function putFile(bucket, id, value) {
+  if (storageMode !== 'dropbox-local') return idbPut(bucket, id, value);
+  // A failed upload must reach the import flow so it can roll back the paper.
+  await remotePut(bucket, id, value);
+  if (hasIndexedDB()) await idbPut(bucket, id, value).catch(() => {});
+  return id;
+}
+
+async function getFile(bucket, id) {
+  if (storageMode !== 'dropbox-local') return idbGet(bucket, id);
+  const url = fileUrl(bucket, id);
+  try {
+    const res = await fetch(url, { cache: 'no-store' });
+    // The file may have been deleted on the other machine.
+    if (res.status === 404) return undefined;
+    if (!res.ok) throw new Error(`本地目录文件读取失败（HTTP ${res.status}）`);
+    return await (isBinary(bucket) ? res.blob() : res.json());
+  } catch (err) {
+    const cached = hasIndexedDB() ? await idbGet(bucket, id).catch(() => undefined) : undefined;
+    if (cached !== undefined) return cached;
+    throw err;
+  }
+}
+
+async function deleteFile(bucket, id) {
+  if (storageMode !== 'dropbox-local') return idbDelete(bucket, id);
+  const res = await fetch(fileUrl(bucket, id), { method: 'DELETE' });
+  if (!res.ok) throw new Error(`本地目录文件删除失败（HTTP ${res.status}）`);
+  if (hasIndexedDB()) await idbDelete(bucket, id).catch(() => {});
+}
+
+export const dbPut = (id, blob) => putFile(STORE, id, blob);
+export const dbGet = id => getFile(STORE, id);
+export const dbDelete = id => deleteFile(STORE, id);
+export const dbKeys = () => hasIndexedDB() ? idbKeys(STORE) : Promise.resolve([]);
 
 // Small JPEG thumbnails of captured figure regions, keyed by event id.
-export const dbPutThumb = (id, blob) => withStore('readwrite', s => s.put(blob, id), THUMBS);
-export const dbGetThumb = id => withStore('readonly', s => s.get(id), THUMBS);
-export const dbDeleteThumb = id => withStore('readwrite', s => s.delete(id), THUMBS);
+export const dbPutThumb = (id, blob) => putFile(THUMBS, id, blob);
+export const dbGetThumb = id => getFile(THUMBS, id);
+export const dbDeleteThumb = id => deleteFile(THUMBS, id);
 
 // Extracted page texts ({ pages: string[], at }) keyed by paper id.
-export const dbPutText = (id, obj) => withStore('readwrite', s => s.put(obj, id), TEXTS);
-export const dbGetText = id => withStore('readonly', s => s.get(id), TEXTS);
-export const dbDeleteText = id => withStore('readwrite', s => s.delete(id), TEXTS);
+export const dbPutText = (id, obj) => putFile(TEXTS, id, obj);
+export const dbGetText = id => getFile(TEXTS, id);
+export const dbDeleteText = id => deleteFile(TEXTS, id);
 
 // Paragraph translations ({ map: { [textKey]: zh }, meta }) keyed by paper id.
-export const dbPutTranslation = (id, obj) => withStore('readwrite', s => s.put(obj, id), TRANSLATIONS);
-export const dbGetTranslation = id => withStore('readonly', s => s.get(id), TRANSLATIONS);
-export const dbDeleteTranslation = id => withStore('readwrite', s => s.delete(id), TRANSLATIONS);
+export const dbPutTranslation = (id, obj) => putFile(TRANSLATIONS, id, obj);
+export const dbGetTranslation = id => getFile(TRANSLATIONS, id);
+export const dbDeleteTranslation = id => deleteFile(TRANSLATIONS, id);
 
 // Everything stored for one paper.
 export async function dbDeletePaperFiles(id) {
   for (const fn of [dbDelete, dbDeleteText, dbDeleteTranslation]) await fn(id).catch(() => {});
+}
+
+// Full application state persistence in IndexedDB (v4 `app_state` store).
+// Shallow-copy only the branches that carry credentials. Enforce the same
+// boundary for direct IndexedDB writes and serialized directory snapshots.
+export function stateWithoutKeys(state) {
+  if (!state?.settings?.ai) return state;
+  const ai = { ...state.settings.ai };
+  if ('apiKey' in ai) ai.apiKey = '';
+  ai.providers = Object.fromEntries(Object.entries(ai.providers || {}).map(
+    ([id, cfg]) => [id, { ...cfg, apiKey: '' }],
+  ));
+  return { ...state, settings: { ...state.settings, ai } };
+}
+
+export async function dbGetAppState() {
+  if (!hasIndexedDB()) return undefined;
+  return idbGet(APP_STATE, APP_STATE_KEY);
+}
+
+export async function dbGetAppStateWithMeta() {
+  if (!hasIndexedDB()) return { state: null, savedAt: 0 };
+  return withStore('readonly', s => {
+    const state = s.get(APP_STATE_KEY);
+    const meta = s.get(APP_STATE_META_KEY);
+    return () => ({ state: state.result || null, savedAt: meta.result?.savedAt || 0 });
+  }, APP_STATE);
+}
+
+export async function dbPutAppState(state, savedAt = Date.now()) {
+  if (!hasIndexedDB()) return;
+  return withStore('readwrite', s => {
+    s.put(stateWithoutKeys(state), APP_STATE_KEY);
+    s.put({ savedAt }, APP_STATE_META_KEY);
+  }, APP_STATE);
+}
+
+// Upload sequentially and publish state.json only when all four buckets succeeded.
+// Propagate failures so a later launch can retry the migration from IndexedDB.
+export async function dbMigrateLocalFilesToServer() {
+  if (!hasIndexedDB()) return { migrated: 0 };
+  let migrated = 0;
+  for (const bucket of FILE_BUCKETS) {
+    for (const key of await idbKeys(bucket)) {
+      const value = await idbGet(bucket, key);
+      if (value == null) continue;
+      await remotePut(bucket, key, value);
+      migrated++;
+    }
+  }
+  return { migrated };
 }

@@ -1,8 +1,8 @@
-// Bootstrap: load state, apply settings, route between views.
+// Bootstrap: initialize storage (Dropbox local dir or IndexedDB), apply settings, route between views.
 import { store } from './state/store.js';
 import { closeStaleSessions } from './domain/session.js';
 import { $, toast } from './ui/dom.js';
-import { initSidebar, updateSidebar } from './ui/sidebar.js';
+import { initSidebar, updateSidebar, applySidebar } from './ui/sidebar.js';
 import { initImport } from './ui/import.js';
 import * as home from './ui/home.js';
 import * as library from './ui/library.js';
@@ -15,9 +15,10 @@ const views = { home, library, read: reader, review, knowledge, settings };
 let active = null;
 
 export function applySettings() {
-  const s = store.state.settings;
-  document.body.dataset.theme = s.theme || 'light';
-  document.body.dataset.font = s.fontSize || 'medium';
+  const s = store.state;
+  document.documentElement.dataset.theme = s.settings.theme || 'light';
+  document.body.dataset.theme = document.documentElement.dataset.theme;
+  document.body.dataset.font = s.settings.fontSize || 'medium';
 }
 
 function parseHash() {
@@ -46,24 +47,39 @@ async function route() {
   if (name !== 'read') container.scrollTop = 0;
 }
 
-function boot() {
-  store.load();
-  if (closeStaleSessions(store.state)) store.save();
+async function boot() {
+  await store.init();
   applySettings();
   initSidebar();
   initImport();
+  if (store.lastSaveError) {
+    toast(`存储初始化失败（${store.lastSaveError.message}）。请检查数据后刷新，修改前请先导出备份。`, { type: 'error' });
+  }
   store.subscribe(type => {
     if (type === 'save-failed') {
       const err = store.lastSaveError;
-      toast('浏览器存储失败' + (err && err.name === 'QuotaExceededError' ? '：空间不足' : '') + '。本次修改没有保存，请到设置页导出备份。', { type: 'error' });
+      const msg = store.storageMode === 'dropbox-local'
+        ? '本地目录同步保存失败' + (err && err.message ? `（${err.message}）` : '') + '。请检查 serve.py 是否仍在运行，或到设置页导出备份。'
+        : '浏览器存储失败' + (err && err.name === 'QuotaExceededError' ? '：空间不足' : '') + '。本次修改没有保存，请到设置页导出备份。';
+      toast(msg, { type: 'error' });
     }
-    updateSidebar(active ? active.name : '', parseHash().params);
+    if (type === 'reload') {
+      applySettings();
+      applySidebar();
+      route();
+      return;
+    }
+    if (type !== 'sync') {
+      updateSidebar(active ? active.name : '', parseHash().params);
+    }
   });
+  if (!store.lastSaveError && closeStaleSessions(store.state)) store.save();
   if (store.loadInfo.migratedFromV1) toast('已从旧版本迁移你的论文、笔记和记录。旧数据保留未动。', { type: 'ok', sticky: true });
-  if (store.loadInfo.corrupt) toast('本机保存的数据无法读取，已另存一份损坏副本并以空库启动。', { type: 'error' });
+  if (store.loadInfo.migratedToDropbox) toast('已将浏览器中的论文与阅读记录迁移到本地目录。', { type: 'ok', sticky: true });
+  if (store.loadInfo.corrupt) toast('本机缓存无法读取，请检查论文和笔记是否完整。', { type: 'error' });
+  if (!location.hash) history.replaceState(null, '', '#/home');
   window.addEventListener('hashchange', route);
-  if (!location.hash) location.hash = '#/home';
-  route();
+  await route();
 }
 
 boot();
