@@ -209,3 +209,9 @@ dialog#modal.figure-modal { width: min(1500px, 96vw); }
 .g-row:first-child { border-top: 0; }
 .g-row input { width: auto; margin-top: 3px; }
 .g-row.muted { opacity: .6; }
+
+[data-theme="dark"] .btn-danger { color: var(--danger-soft); }
+[data-theme="dark"] .toast { background: var(--surface-2); color: var(--ink); border: 1px solid var(--line-2); }
+[data-theme="dark"] .badge-phrase { background: #3f3052; color: #d9b8fa; }
+[data-theme="dark"] .seg button.active { background: var(--accent); color: var(--accent-ink); }
+[data-theme="dark"] dialog::backdrop { background: rgba(0, 5, 10, .64); }

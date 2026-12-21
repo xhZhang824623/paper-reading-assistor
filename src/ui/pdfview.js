@@ -1,10 +1,14 @@
-// PDF.js based page renderer with a selectable text layer and highlight overlays.
+// PDF.js based page renderer with selectable text layer, offscreen canvas recycling, and overlays.
 import * as pdfjsLib from '../../vendor/pdfjs/pdf.min.mjs';
+import { linesFromItems, orderLinesForReading } from '../domain/reflow.js';
+import { dehyphenate } from '../domain/anchors.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('../../vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
 
 const PADDING = 32;
 const ROW_GAP = 12;
+const RECYCLE_BUFFER_PAGES = 4;
+const RECYCLE_DEBOUNCE_MS = 250;
 
 export class PdfView {
   constructor(container, { onPageChange = null, onRendered = null } = {}) {
@@ -12,24 +16,33 @@ export class PdfView {
     this.onPageChange = onPageChange;
     this.onRendered = onRendered;
     this.doc = null;
-    this.pages = [];        // {num, proxy, width, height, el, rendered, task}
+    this.pages = [];        // {num, proxy, width, height, el, row, side, vp1, rendered, task}
     this.zoom = 'auto';
     this.scale = 1;
     this.notes = [];
+    this.markers = [];
+    this.searchHits = [];   // [{page, rect, index}]
+    this.activeSearchIndex = -1;
     this.texts = {};
     this.lines = {};
-    this.side = false;        // show a side column (translation) next to each page
+    this.side = false;      // show a side column (translation) next to each page
     this.sideRender = null;
     this.destroyed = false;
     this.current = 1;
-    this._onScroll = () => this._trackPage();
+    this._recycleT = null;
+    this._onScroll = () => {
+      this._trackPage();
+      this._scheduleRecycle();
+    };
     this._onResize = () => { if (this.zoom === 'auto') this._relayout(); };
     this.observer = null;
   }
 
   async load(blob, { zoom = 'auto', page = 1, scrollTop = null } = {}) {
     const data = await blob.arrayBuffer();
-    this.doc = await pdfjsLib.getDocument({ data }).promise;
+    if (this.destroyed) return;
+    this.loadingTask = pdfjsLib.getDocument({ data });
+    this.doc = await this.loadingTask.promise;
     if (this.destroyed) return;
     this.zoom = zoom || 'auto';
     const wrap = document.createElement('div');
@@ -74,6 +87,7 @@ export class PdfView {
     if (scrollTop != null && scrollTop > 0) this.container.scrollTop = scrollTop;
     else if (page > 1) this.goTo(page);
     this._trackPage();
+    this._scheduleRecycle();
   }
 
   get pageCount() { return this.pages.length; }
@@ -92,16 +106,31 @@ export class PdfView {
       p.el.style.height = Math.floor(p.height * this.scale) + 'px';
       p.el.style.setProperty('--scale-factor', String(this.scale));
       p.side.style.width = Math.floor(p.width * this.scale) + 'px';
+      p.side.style.height = '';
       p.side.style.minHeight = Math.floor(p.height * this.scale) + 'px';
       p.side.style.fontSize = Math.max(10.5, Math.min(15, p.width * this.scale * 0.0205)).toFixed(1) + 'px';
     }
   }
 
-  _relayout() {
-    const ratio = this.container.scrollTop / Math.max(1, this.container.scrollHeight);
+  // Translation rows may be taller than the original. Keep the same point on the
+  // current page when switching layouts, even if earlier rows change height.
+  _readingPoint() {
+    const page = this.pages[this.current - 1];
+    if (!page) return null;
+    const offset = this.container.scrollTop + this.container.clientHeight * 0.4 - page.el.offsetTop;
+    return { page, fraction: Math.min(1, Math.max(0, offset / page.el.offsetHeight)) };
+  }
+
+  _relayout(point = this._readingPoint()) {
     for (const p of this.pages) this._clearPage(p);
     this._applyScale();
-    this.container.scrollTop = ratio * this.container.scrollHeight;
+    if (this.side) this.refreshSide();
+    if (point) {
+      const el = point.page.el;
+      this.container.scrollTop = el.offsetTop + el.offsetHeight * point.fraction - this.container.clientHeight * 0.4;
+    }
+    this._trackPage();
+    this._scheduleRecycle();
     for (const p of this.pages) if (this._visible(p.el)) this._render(p.num);
   }
 
@@ -113,8 +142,52 @@ export class PdfView {
   _clearPage(p) {
     if (p.task) { try { p.task.cancel(); } catch {} p.task = null; }
     p.rendered = false;
-    p.el.querySelectorAll('canvas, .textLayer, .pdf-hl, .pdf-marker').forEach(n => n.remove());
+    p.el.querySelectorAll('canvas').forEach(c => { c.width = 0; c.height = 0; c.remove(); });
+    p.el.querySelectorAll('.textLayer, .pdf-hl, .pdf-marker, .pdf-search-hit, .zh-src').forEach(n => n.remove());
     p.el.classList.add('loading');
+  }
+
+  _scheduleRecycle() {
+    clearTimeout(this._recycleT);
+    this._recycleT = setTimeout(() => {
+      this._recycleT = null;
+      if (!this.destroyed) this._recycleOffscreen();
+    }, RECYCLE_DEBOUNCE_MS);
+  }
+
+  // Release high-DPI <canvas> and .textLayer DOM for pages beyond ±4 of the currently visible page range,
+  // while preserving cached this.texts[num] and this.lines[num].
+  _recycleOffscreen() {
+    if (this.destroyed || !this.pages.length) return;
+    const c = this.container.getBoundingClientRect();
+    let minVis = Infinity, maxVis = -Infinity;
+    for (const p of this.pages) {
+      const r = p.row.getBoundingClientRect();
+      if (r.bottom >= c.top && r.top <= c.bottom) {
+        if (p.num < minVis) minVis = p.num;
+        if (p.num > maxVis) maxVis = p.num;
+      }
+    }
+    if (minVis === Infinity) { minVis = this.current; maxVis = this.current; }
+
+    for (const p of this.pages) {
+      if (p.num < minVis - RECYCLE_BUFFER_PAGES || p.num > maxVis + RECYCLE_BUFFER_PAGES) {
+        if (!p.rendered && !p.task) continue;
+        this._clearPage(p);
+      } else if (!p.rendered && !p.task && this._visible(p.el)) {
+        this._render(p.num);
+      }
+    }
+  }
+
+  _cacheTextAndLines(num, tc, p) {
+    if (this.lines[num] && this.texts[num] != null) return;
+    const rawLines = linesFromContent(tc, p);
+    const ordered = orderLinesForReading(rawLines, { pageWidth: p.width }).lines;
+    this.lines[num] = ordered;
+    this.texts[num] = ordered.length
+      ? ordered.map(l => l.text).join('\n')
+      : tc.items.map(it => it.str + (it.hasEOL ? '\n' : '')).join('');
   }
 
   async _render(num) {
@@ -133,11 +206,12 @@ export class PdfView {
     try {
       await task.promise;
     } catch (err) {
-      p.task = null;
+      if (p.task === task) p.task = null;
+      canvas.width = 0; canvas.height = 0;
       return; // cancelled or failed; a later layout pass retries
     }
-    if (this.destroyed || p.task !== task) return;
-    p.task = null;
+    if (this.destroyed || p.task !== task) { canvas.width = 0; canvas.height = 0; return; }
+    // Keep the task identity until text layout completes. Zoom/recycling may supersede it.
     p.el.prepend(canvas);
     p.el.classList.remove('loading');
     const textLayerDiv = document.createElement('div');
@@ -145,40 +219,39 @@ export class PdfView {
     p.el.append(textLayerDiv);
     try {
       const textContent = await p.proxy.getTextContent();
-      if (this.destroyed) return;
-      this.texts[num] = textContent.items.map(it => it.str + (it.hasEOL ? '\n' : '')).join('');
-      this.lines[num] = linesFromContent(textContent, p);
-      // PDF.js lays the text layer out with a generic font (serif / sans-serif) and stretches each run to
-      // the right total width, so characters mid-line drift from the rendered glyphs. The embedded fonts
-      // are already loaded into the document under their loadedName (same as the style key), so prefer
-      // them: widths then match the canvas and selections land on the right characters.
+      if (this.destroyed || p.task !== task) return;
+      this._cacheTextAndLines(num, textContent, p);
+      // Prefer embedded loaded fonts so selection widths align with painted glyphs.
       for (const [name, style] of Object.entries(textContent.styles || {})) {
         if (style && style.fontFamily && !String(style.fontFamily).includes(name)) style.fontFamily = name + ', ' + style.fontFamily;
       }
       const layer = new pdfjsLib.TextLayer({ textContentSource: textContent, container: textLayerDiv, viewport: vp });
       await layer.render();
+      if (this.destroyed || p.task !== task) return;
       const end = document.createElement('div');
       end.className = 'endOfContent';
       textLayerDiv.append(end);
     } catch (err) {
       console.warn('text layer failed on page', num, err);
     }
+    if (this.destroyed || p.task !== task) return;
+    p.task = null;
     p.rendered = true;
     try { this._inkFit(p, canvas); } catch (err) { console.warn('ink fit skipped', err); }
     this._drawHighlights(p);
+    this._drawSearchHits(p);
     this._drawMarkers(p);
     this._renderSide(p);
     if (this.onRendered) this.onRendered(num);
   }
 
-  // PDF.js sizes each text run from the PDF's advance widths, which in justified text come out one
-  // to two percent short of the painted glyphs, so selections miss the last letters of a line.
   // Widen line-final runs so their right edge meets the rightmost ink on the canvas.
   _inkFit(p, canvas) {
     const spans = Array.from(p.el.querySelectorAll('.textLayer span')).filter(s => s.textContent.trim().length >= 12);
     if (!spans.length) return;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     const pr = p.el.getBoundingClientRect();
+    if (!pr.width) return;
     const dpr = canvas.width / pr.width;
     const rects = spans.map(s => s.getBoundingClientRect());
     let adjusted = 0;
@@ -187,7 +260,6 @@ export class PdfView {
       if (r.width < 60 || r.height < 4) continue;
       const tf = s.style.transform || '';
       if (tf && !/^scaleX\([\d.]+\)$/.test(tf)) continue;
-      // skip runs that are followed by another run on the same line
       const next = rects.some((o, j) => j !== i && Math.abs(o.top - r.top) < r.height * 0.5 && o.left >= r.right - 2 && o.left < r.right + 40);
       if (next) continue;
       const window = Math.min(14, Math.max(6, r.width * 0.03));
@@ -224,36 +296,72 @@ export class PdfView {
     const p = this.pages[num - 1];
     if (!p) return '';
     const tc = await p.proxy.getTextContent();
-    this.texts[num] = tc.items.map(it => it.str + (it.hasEOL ? '\n' : '')).join('');
-    this.lines[num] = linesFromContent(tc, p);
+    this._cacheTextAndLines(num, tc, p);
     return this.texts[num];
   }
 
-  // Text lines with geometry (page points, y = top), for paragraph reflow and the side column.
+  // Text lines with geometry (page points, y = top), ordered in reading order.
   pageLines(num) { return this.lines[num] || []; }
   async ensurePageLines(num) { if (!this.lines[num]) await this.ensurePageText(num); return this.lines[num] || []; }
+
+  // Read embedded PDF outline bookmarks and resolve their destination page numbers.
+  async getOutlineItems() {
+    if (!this.doc) return [];
+    let rawOutline = null;
+    try { rawOutline = await this.doc.getOutline(); } catch { return []; }
+    if (!Array.isArray(rawOutline) || !rawOutline.length) return [];
+
+    const out = [];
+    const walk = async (nodes, level) => {
+      for (const node of nodes) {
+        if (!node) continue;
+        const title = String(node.title || '').replace(/\s+/g, ' ').trim();
+        let page = null, yRatio = 0;
+        try {
+          let dest = node.dest;
+          if (typeof dest === 'string') dest = await this.doc.getDestination(dest);
+          if (Array.isArray(dest) && dest.length > 0) {
+            const ref = dest[0];
+            if (typeof ref === 'number') page = ref + 1;
+            else if (ref && typeof ref === 'object') page = (await this.doc.getPageIndex(ref)) + 1;
+            const y = ['FitH', 'FitBH'].includes(dest[1]?.name) ? dest[2] : dest[3];
+            if (page && this.pages[page - 1] && typeof y === 'number') {
+              const p = this.pages[page - 1];
+              const [, vy] = p.vp1.convertToViewportPoint(typeof dest[2] === 'number' ? dest[2] : 0, y);
+              if (Number.isFinite(vy) && p.height > 0) yRatio = Math.max(0, Math.min(0.95, vy / p.height));
+            }
+          }
+        } catch { /* unresolvable bookmark */ }
+        if (title && page && page >= 1 && page <= this.pages.length) {
+          out.push({ title, page, yRatio, level });
+        }
+        if (Array.isArray(node.items) && node.items.length) await walk(node.items, Math.min(4, level + 1));
+      }
+    };
+    await walk(rawOutline, 0);
+    return out;
+  }
 
   // A side column next to every page (used for the translation), filled by render(num, el, page).
   setSide(render) { this.sideRender = render; }
   showSide(on) {
     on = !!on;
     if (on === this.side) { if (on) this.refreshSide(); return; }
+    const point = this._readingPoint();
     this.side = on;
     if (this.wrap) this.wrap.classList.toggle('with-side', on);
     for (const p of this.pages) p.side.hidden = !on;
-    if (this.zoom === 'auto') this._relayout();
-    else this.refreshSide();
+    this._relayout(point);
   }
   refreshSide(nums = null) {
-    for (const p of this.pages) if (p.rendered && (!nums || nums.includes(p.num))) this._renderSide(p);
+    for (const p of this.pages) if ((p.rendered || this.side) && (!nums || nums.includes(p.num))) this._renderSide(p);
   }
   _renderSide(p) {
     if (!this.side || !this.sideRender) return;
     try { this.sideRender(p.num, p.side, p); } catch (err) { console.warn('side render failed', err); }
   }
 
-  // Text of every page, extracted on demand and cached. Pages are separated with a page marker so the
-  // model can cite page numbers.
+  // Text of every page, extracted on demand and cached.
   async allText() {
     if (this.fullText) return this.fullText;
     const parts = [];
@@ -276,17 +384,21 @@ export class PdfView {
     return canvas;
   }
 
-  // Crop a region (normalized page coordinates) to a PNG data URL, rendered sharp enough for a model.
+  // Crop a region (normalized page coordinates) to a PNG data URL, unaffected by CSS dark-page filters.
   async renderRegion(num, rect, { targetWidth = 1200 } = {}) {
     const p = this.pages[num - 1];
     if (!p) return null;
     const scale = Math.min(4, Math.max(1.5, targetWidth / Math.max(1, p.width * rect.w)));
     const canvas = await this._renderOffscreen(num, scale);
+    if (!canvas) return null;
     const sx = Math.max(0, Math.floor(rect.x * canvas.width)), sy = Math.max(0, Math.floor(rect.y * canvas.height));
     const sw = Math.max(1, Math.min(canvas.width - sx, Math.ceil(rect.w * canvas.width))), sh = Math.max(1, Math.min(canvas.height - sy, Math.ceil(rect.h * canvas.height)));
     const out = document.createElement('canvas'); out.width = sw; out.height = sh;
     out.getContext('2d').drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
-    return out.toDataURL('image/png');
+    canvas.width = 0; canvas.height = 0;
+    const url = out.toDataURL('image/png');
+    out.width = 0; out.height = 0;
+    return url;
   }
 
   // Whole page as a JPEG data URL (for "send page images with whole-paper questions").
@@ -294,7 +406,10 @@ export class PdfView {
     const p = this.pages[num - 1];
     if (!p) return null;
     const canvas = await this._renderOffscreen(num, Math.min(2, maxWidth / p.width));
-    return canvas.toDataURL('image/jpeg', quality);
+    if (!canvas) return null;
+    const url = canvas.toDataURL('image/jpeg', quality);
+    canvas.width = 0; canvas.height = 0;
+    return url;
   }
 
   setZoom(zoom) {
@@ -305,28 +420,32 @@ export class PdfView {
   zoomStep(dir) {
     const cur = this.scale;
     const steps = [0.5, 0.65, 0.8, 0.9, 1, 1.15, 1.3, 1.5, 1.75, 2, 2.5];
-    let next = dir > 0 ? steps.find(s => s > cur + 0.01) : [...steps].reverse().find(s => s < cur - 0.01);
+    const next = dir > 0 ? steps.find(s => s > cur + 0.01) : [...steps].reverse().find(s => s < cur - 0.01);
     if (!next) return;
     this.setZoom(next);
   }
 
-  goTo(num) {
+  goTo(num, yRatio = 0) {
     const p = this.pages[num - 1];
     if (!p) return;
-    this.container.scrollTop = p.el.offsetTop - 8;
+    const maxOffset = Math.max(0, p.el.offsetHeight - this.container.clientHeight * 0.4);
+    const offset = Math.min(maxOffset, Math.max(0, yRatio * p.el.offsetHeight - 28));
+    this.container.scrollTop = Math.max(0, p.el.offsetTop + offset - 8);
+    if (!p.rendered && !p.task) this._render(p.num);
   }
 
   _trackPage() {
     if (this._raf) return;
     this._raf = requestAnimationFrame(() => {
       this._raf = null;
+      if (this.destroyed || !this.pages.length) return;
       const c = this.container.getBoundingClientRect();
       const mid = c.top + c.height * 0.4;
       let best = 1, bestDist = Infinity;
       for (const p of this.pages) {
-        const r = p.el.getBoundingClientRect();
+        const r = p.row.getBoundingClientRect();
         if (r.bottom < c.top || r.top > c.bottom) continue;
-        const d = Math.abs((r.top + r.bottom) / 2 - mid);
+        const d = Math.max(0, r.top - mid, mid - r.bottom);
         if (d < bestDist) { bestDist = d; best = p.num; }
       }
       if (best !== this.current) { this.current = best; if (this.onPageChange) this.onPageChange(best); }
@@ -338,8 +457,28 @@ export class PdfView {
     for (const p of this.pages) if (p.rendered) this._drawHighlights(p);
   }
 
-  // Note markers: items = [{id, kind, page, x, y, title}] placed at normalized page coordinates
-  // (right after the annotated text); items at nearly the same spot share one marker.
+  setSearchHits(hits, activeIndex = -1) {
+    this.searchHits = hits || [];
+    this.activeSearchIndex = activeIndex;
+    for (const p of this.pages) if (p.rendered) this._drawSearchHits(p);
+  }
+
+  _drawSearchHits(p) {
+    p.el.querySelectorAll('.pdf-search-hit').forEach(n => n.remove());
+    if (!this.searchHits.length) return;
+    for (let i = 0; i < this.searchHits.length; i++) {
+      const h = this.searchHits[i];
+      if (h.page !== p.num || !h.rect) continue;
+      const d = document.createElement('div');
+      d.className = 'pdf-search-hit' + (i === this.activeSearchIndex ? ' active' : '');
+      d.style.left = (h.rect.x * 100) + '%';
+      d.style.top = (h.rect.y * 100) + '%';
+      d.style.width = (h.rect.w * 100) + '%';
+      d.style.height = (h.rect.h * 100) + '%';
+      p.el.append(d);
+    }
+  }
+
   setMarkers(items) {
     this.markers = (items || []).filter(m => m && m.page && typeof m.y === 'number' && typeof m.x === 'number');
     for (const p of this.pages) if (p.rendered) this._drawMarkers(p);
@@ -369,10 +508,18 @@ export class PdfView {
   _drawHighlights(p) {
     p.el.querySelectorAll('.pdf-hl').forEach(n => n.remove());
     for (const n of this.notes) {
-      if (n.anchor.page !== p.num) continue;
-      for (const r of n.anchor.rects || []) {
+      let rects = null;
+      if (n.anchor.page === p.num) rects = n.anchor.rects || [];
+      else if (Array.isArray(n.anchor.extraPages)) {
+        const ep = n.anchor.extraPages.find(x => x.page === p.num);
+        if (ep) rects = ep.rects || [];
+      }
+      if (!rects || !rects.length) continue;
+      const colorCls = 'hl-' + (n.color || 'yellow');
+      const cls = ['pdf-hl', n.type === 'highlight' ? '' : n.type, colorCls].filter(Boolean).join(' ');
+      for (const r of rects) {
         const d = document.createElement('div');
-        d.className = 'pdf-hl ' + (n.type === 'highlight' ? '' : n.type);
+        d.className = cls;
         d.dataset.note = n.id;
         d.title = n.text ? n.text.slice(0, 120) : '高亮';
         d.style.left = (r.x * 100) + '%';
@@ -391,39 +538,89 @@ export class PdfView {
     if (!p) return false;
     const rect = (anchor.rects || [])[0];
     const y = p.el.offsetTop + (rect ? rect.y * p.el.offsetHeight : 0);
-    this.container.scrollTop = Math.max(0, y - this.container.clientHeight * 0.3);
+    this.container.scrollTop = Math.max(0, y - this.container.clientHeight * 0.4);
+    if (rect && this.container.scrollWidth > this.container.clientWidth) {
+      const x = p.el.offsetLeft + rect.x * p.el.offsetWidth;
+      this.container.scrollLeft = Math.max(0, x - this.container.clientWidth * 0.2);
+    }
+    if (!p.rendered && !p.task) this._render(p.num);
     return true;
   }
 
-  // Build selection info from the current DOM selection, or null if it is not inside a page.
-  selectionInfo() {
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
-    const range = sel.getRangeAt(0);
-    const startEl = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
-    const pageEl = startEl && startEl.closest('.pdf-page');
-    if (!pageEl || !this.container.contains(pageEl)) return null;
-    const num = Number(pageEl.dataset.page);
+  _extractPageRects(range, pageEl) {
     const pr = pageEl.getBoundingClientRect();
+    if (!pr.width || !pr.height) return [];
     const rects = [];
     for (const r of range.getClientRects()) {
-      if (r.width < 1 || r.height < 1) continue;
-      if (r.bottom < pr.top || r.top > pr.bottom) continue;
+      if (r.width < 1 || r.height < 1 || r.height >= pr.height) continue;
+      if (r.bottom < pr.top || r.top > pr.bottom || r.right < pr.left || r.left > pr.right) continue;
       const x = (Math.max(r.left, pr.left) - pr.left) / pr.width;
       const y = (Math.max(r.top, pr.top) - pr.top) / pr.height;
       const w = (Math.min(r.right, pr.right) - Math.max(r.left, pr.left)) / pr.width;
       const h = (Math.min(r.bottom, pr.bottom) - Math.max(r.top, pr.top)) / pr.height;
       if (w <= 0 || h <= 0) continue;
       const last = rects[rects.length - 1];
-      if (last && Math.abs(last.y - y) < 0.002 && Math.abs(last.h - h) < 0.002 && x <= last.x + last.w + 0.01) {
-        last.w = Math.max(last.w, x + w - last.x); continue;
+      if (last && Math.abs(last.y - y) < 0.002 && Math.abs(last.h - h) < 0.002 && x >= last.x && x <= last.x + last.w + 0.01) {
+        last.w = Math.max(last.w, x + w - last.x);
+        continue;
       }
       rects.push({ x, y, w, h });
     }
-    const quote = sel.toString().replace(/\s+/g, ' ').trim();
+    return rects;
+  }
+
+  // Build selection info from the current DOM selection, supporting selections across adjacent pages
+  // without capturing side-column translations or page-number badges.
+  selectionInfo() {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+    const range = sel.getRangeAt(0);
+    const startEl = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+    const endEl = range.endContainer.nodeType === 1 ? range.endContainer : range.endContainer.parentElement;
+    const startPageEl = startEl && startEl.closest('.pdf-page');
+    const endPageEl = endEl && endEl.closest('.pdf-page');
+    if (!this.container.contains(startPageEl) || !this.container.contains(endPageEl)) return null;
+    const pStart = Number(startPageEl.dataset.page);
+    const pEnd = Number(endPageEl.dataset.page);
+    const parts = [];
+    for (let k = pStart; k <= pEnd; k++) {
+      const page = this.pages[k - 1];
+      const layer = page.el.querySelector('.textLayer');
+      if (!layer || !range.intersectsNode(layer)) continue;
+      const sub = document.createRange();
+      sub.selectNodeContents(layer);
+      if (layer.contains(range.startContainer)) sub.setStart(range.startContainer, range.startOffset);
+      if (layer.contains(range.endContainer)) sub.setEnd(range.endContainer, range.endOffset);
+
+      // Range.toString() drops PDF.js line breaks. Keep them for words split across lines.
+      const fragment = sub.cloneContents();
+      fragment.querySelectorAll('br').forEach(br => br.replaceWith(' '));
+      const text = fragment.textContent.replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      const rects = this._extractPageRects(sub, page.el);
+      parts.push({ page: k, text, rects, bounding: sub.getBoundingClientRect() });
+    }
+
+    if (!parts.length) return null;
+    const rawCombined = parts.map(pt => pt.text).filter(Boolean).join(' ');
+    const quote = dehyphenate(rawCombined).replace(/\s+/g, ' ').trim();
     if (!quote) return null;
-    const bounding = range.getBoundingClientRect();
-    return { page: num, quote, rects, bounding, pageText: this.texts[num] || '' };
+
+    const primary = parts[0];
+    const lastPart = parts[parts.length - 1];
+    const extraPages = parts.slice(1).filter(pt => pt.rects.length > 0).map(pt => ({ page: pt.page, rects: pt.rects }));
+    const combinedPageText = dehyphenate(parts.map(pt => this.texts[pt.page] || '').filter(Boolean).join('\n'));
+    const bounding = primary.bounding.top >= 56 ? primary.bounding : lastPart.bounding;
+
+    return {
+      page: primary.page,
+      endPage: lastPart.page !== primary.page ? lastPart.page : null,
+      quote,
+      rects: primary.rects,
+      extraPages,
+      bounding,
+      pageText: combinedPageText,
+    };
   }
 
   destroy() {
@@ -433,32 +630,17 @@ export class PdfView {
     window.removeEventListener('resize', this._onResize);
     if (this.ro) { this.ro.disconnect(); this.ro = null; }
     clearTimeout(this._roT);
-    for (const p of this.pages) { if (p.task) { try { p.task.cancel(); } catch {} } }
-    if (this.doc) { try { this.doc.destroy(); } catch {} }
+    clearTimeout(this._recycleT);
+    if (this._raf) { cancelAnimationFrame(this._raf); this._raf = null; }
+    for (const p of this.pages) this._clearPage(p);
+    if (this.loadingTask) this.loadingTask.destroy().catch(() => {});
     this.pages = [];
     this.container.innerHTML = '';
   }
 }
 
-
 // Group text items into lines with positions in page points (origin top-left, y = line top).
-function linesFromContent(tc, p) {
+export function linesFromContent(tc, p) {
   const vp = p.vp1 || p.proxy.getViewport({ scale: 1 });
-  const lines = [];
-  let cur = null;
-  const push = () => { if (cur && cur.text.trim()) lines.push(cur); cur = null; };
-  for (const it of tc.items) {
-    if (typeof it.str !== 'string') continue;
-    const t = it.transform || [1, 0, 0, 1, 0, 0];
-    const h = Math.abs(it.height || t[3] || t[0]) || 10;
-    const [vx, vy] = vp.convertToViewportPoint(t[4], t[5]);
-    const w = it.width || 0;
-    if (cur && Math.abs(vy - cur.base) > cur.h * 0.5) push();
-    if (!cur) cur = { text: '', x: vx, right: vx + w, base: vy, h };
-    cur.text += it.str;
-    cur.x = Math.min(cur.x, vx); cur.right = Math.max(cur.right, vx + w); cur.h = Math.max(cur.h, h);
-    if (it.hasEOL) push();
-  }
-  push();
-  return lines.map(l => ({ text: l.text, x: l.x, y: l.base - l.h * 0.85, w: Math.max(0, l.right - l.x), h: l.h * 1.1 }));
+  return linesFromItems(tc.items, (tx, ty) => vp.convertToViewportPoint(tx, ty));
 }

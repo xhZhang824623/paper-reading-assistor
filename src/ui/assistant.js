@@ -12,15 +12,24 @@ import { diagramMarkup, initDiagram } from './diagram.js';
 import { renderDiagrams } from './mermaid.js';
 import { renderSvgFigures } from './figures.js';
 import { renderMath } from './math.js';
-import { anchorLabel, dehyphenate } from '../domain/anchors.js';
+import { anchorLabel, dehyphenate, highlightColorMeta } from '../domain/anchors.js';
 import { editKnowledgeModal, explanationModal, glossaryModal, kindBadge } from './knowledge.js';
 import { touchSession, activeSession } from '../domain/session.js';
 
 const AI_ACTIONS = ['translate', 'explain', 'summarize', 'ask'];
 
 export function mountAssistant(root, ctx) {
-  const state = { tab: 'thread', askContext: null, parent: null, image: null, controllers: new Map(), destroyed: false };
+  const state = {
+    tab: 'thread',
+    askContext: null,
+    askScope: 'page',
+    parent: null,
+    image: null,
+    controllers: new Map(),
+    destroyed: false,
+  };
   const paper = () => ctx.paper;
+  const canUsePageScope = () => !!(ctx.getCurrentPageContext && (!ctx.hasPageScope || ctx.hasPageScope()));
 
   function shell() {
     render(root, html`
@@ -34,14 +43,29 @@ export function mountAssistant(root, ctx) {
       <div class="assistant-foot">
         <div class="ask-attach" id="askAttach" hidden></div>
         <textarea id="askBox" placeholder="提问，或针对上一条回答追问…（Enter 发送，Shift+Enter 换行）" rows="2"></textarea>
-        <div class="row"><span class="ctx" id="askCtx"></span><button class="btn btn-sm btn-ghost" id="askClear" hidden>清除</button><button class="btn btn-sm" id="askSummary" title="把整篇论文发给模型，生成全文概要">总结全文</button><button class="btn btn-sm btn-primary" id="askSend">发送</button></div>
+        <div class="row ask-foot-bar">
+          <span class="seg ask-scope" id="askScope" hidden role="group" aria-label="提问范围">
+            <button type="button" data-scope="page" class="active" title="只发送当前阅读页及前后各 1 页，响应快、省额度">当前页</button>
+            <button type="button" data-scope="full" title="把整篇论文全文发给模型">全文</button>
+          </span>
+          <span class="ctx" id="askCtx"></span>
+          <button class="btn btn-sm btn-ghost" id="askClear" hidden>清除</button>
+          <button class="btn btn-sm" id="askSummary" title="把整篇论文发给模型，生成全文概要">总结全文</button>
+          <button class="btn btn-sm btn-primary" id="askSend">发送</button>
+        </div>
       </div>`);
     $$('[data-tab]', root).forEach(b => b.onclick = () => setTab(b.dataset.tab));
     $('[data-close]', root).onclick = () => ctx.onToggle && ctx.onToggle(false);
     const box = $('#askBox', root);
     box.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } };
     $('#askSend', root).onclick = send;
-    $('#askClear', root).onclick = () => { state.askContext = null; state.parent = null; updateAskCtx(); };
+    $('#askClear', root).onclick = () => { state.askContext = null; state.parent = null; ctx.clearSelection?.(); updateAskCtx(); };
+    $('#askScope', root).addEventListener('click', e => {
+      const b = e.target.closest('[data-scope]');
+      if (!b) return;
+      state.askScope = b.dataset.scope === 'full' ? 'full' : 'page';
+      updateAskCtx();
+    });
     $('#askAttach', root).addEventListener('click', e => {
       const b = e.target.closest('[data-img]');
       if (!b) return;
@@ -114,14 +138,20 @@ export function mountAssistant(root, ctx) {
     }
   }
 
+  function fmtChars(n) {
+    if (!n) return '0 字符';
+    return n < 1000 ? n + ' 字符' : '约 ' + (n / 1000).toFixed(1).replace(/\.0$/, '') + ' 千字符';
+  }
+
   function card(e) {
     const statusBadge = e.status === 'demo' ? html`<span class="badge">示例回答</span>` : e.status === 'unavailable' ? html`<span class="badge badge-warn">未调用 AI</span>` : e.status === 'error' ? html`<span class="badge badge-danger">失败</span>` : e.status === 'streaming' ? html`<span class="badge badge-accent">生成中</span>` : e.model ? html`<span class="badge">${e.model.replace('claude-', '')}</span>` : '';
     const answered = ['done', 'demo'].includes(e.status);
+    const scopeLabel = e.scope === 'page' ? '当前页范围' : '整篇论文';
     return html`<article class="answer ${e.status}" data-event="${e.id}">
       <div class="answer-head"><span class="badge badge-accent">${ACTION_NAMES[e.action]}</span>${statusBadge}<span>${fmtTime(e.at)}${e.latencyMs ? ' · ' + (e.latencyMs / 1000).toFixed(1) + 's' : ''}</span><span class="spacer"></span><button class="icon-btn" data-del="${e.id}" title="删除这条记录" aria-label="删除">×</button></div>
       ${answered ? html`<div class="feedback">${['unclear', 'understood', 'review'].map(f => html`<button data-fb="${f}" data-event="${e.id}" class="${e.feedback === f ? 'active ' + f : ''}">${FEEDBACK[f]}</button>`)}</div>` : ''}
       ${e.hasImage && e.scope === 'image' ? html`<div class="answer-thumb-wrap"><img class="answer-thumb" data-thumb="${e.id}" alt="框选区域" title="点击回到原文位置" data-jump="${e.id}"><div class="small muted">第 ${e.anchor ? e.anchor.page : '?'} 页的框选区域截图已发送</div></div>` : ''}
-      ${e.quote ? html`<div class="answer-quote collapsed" title="点击展开">${e.quote}</div>` : e.docChars ? html`<div class="answer-quote">整篇论文 · ${e.docSource || '全文'} · 约 ${Math.round(e.docChars / 1000)} 千字符${e.imagePages ? ' + ' + e.imagePages + ' 页截图' : ''}已发送</div>` : ''}
+      ${e.quote ? html`<div class="answer-quote collapsed" title="点击展开">${e.quote}</div>` : e.docChars ? html`<div class="answer-quote">${scopeLabel} · ${e.docSource || '全文'} · ${fmtChars(e.docChars)}${e.imagePages ? ' + ' + e.imagePages + ' 页截图' : ''}已发送</div>` : ''}
       ${e.action === 'ask' && e.question ? html`<div class="answer-q">${e.question}</div>` : ''}
       <div class="answer-body md ${e.status === 'unavailable' ? 'unavailable' : ''} ${e.status === 'streaming' ? 'streaming-dot' : ''}">${e.status === 'unavailable' ? e.error : e.status === 'error' ? html`<span class="muted">${e.error || '请求失败'}</span>${e.response ? markdownLite(e.response) : ''}` : markdownLite(e.response)}</div>
       ${e.status === 'demo' && ['explain', 'ask'].includes(e.action) ? html`<details class="block" style="margin-top:8px"><summary>互动图解 · Domain shift</summary>${diagramMarkup()}</details>` : ''}
@@ -135,8 +165,6 @@ export function mountAssistant(root, ctx) {
     </article>`;
   }
 
-  // What an answer can be saved as: a concept (explain/ask), a word or phrase (short translation),
-  // or a batch of concepts from the glossary of a whole-paper summary.
   function saveButton(e) {
     if (e.action === 'translate') {
       const t = (e.quote || '').replace(/\s+/g, ' ').trim();
@@ -158,12 +186,15 @@ export function mountAssistant(root, ctx) {
     const label = { highlight: '高亮', comment: '笔记', question: '疑问' };
     const header = html`<div class="row-between" style="margin-bottom:8px"><span class="small muted">${notes.length} 条笔记与疑问</span><label class="checkbox small"><input type="checkbox" data-show-hl ${state.showHighlights ? 'checked' : ''}> 显示高亮（${highlights.length}）</label></div>`;
     if (!notes.length) { render(body, html`${header}<div class="empty" style="margin-top:8px">${all.length ? '只有高亮，还没有写过笔记。选中原文按 B 记笔记。' : '还没有笔记。选中原文后按 B 记笔记，H 高亮。'}</div>`); return; }
-    render(body, html`${header}${notes.map(n => html`<div class="note-card" data-note="${n.id}">
-      <div class="row-between"><span><span class="badge ${n.type === 'question' ? 'badge-warn' : n.type === 'comment' ? 'badge-accent' : ''}">${label[n.type]}${n.type === 'question' && n.resolved ? ' · 已解决' : ''}</span> <span class="small muted">${anchorLabel(n.anchor)} · ${relTime(n.at)}</span></span><span class="row"><button class="icon-btn" data-edit-note="${n.id}" title="编辑" aria-label="编辑">✎</button><button class="icon-btn" data-del-note="${n.id}" title="删除" aria-label="删除">×</button></span></div>
-      ${n.quote ? html`<div class="quote">${dehyphenate(n.quote).slice(0, 300)}</div>` : ''}
-      ${n.text ? html`<div>${n.text}</div>` : ''}
-      <div class="row"><button class="btn btn-sm btn-ghost" data-jump-note="${n.id}">回到原文</button>${n.type === 'question' && !n.resolved ? html`<button class="btn btn-sm btn-ghost" data-resolve="${n.id}">标为已解决</button>` : ''}</div>
-    </div>`)}`);
+    render(body, html`${header}${notes.map(n => {
+      const cm = highlightColorMeta(n.color);
+      return html`<div class="note-card" data-note="${n.id}">
+        <div class="row-between"><span><span class="badge ${n.type === 'question' ? 'badge-warn' : n.type === 'comment' ? 'badge-accent' : ''}"><i class="hl-swatch ${cm.id}"></i>${label[n.type]} · ${cm.short}${n.type === 'question' && n.resolved ? ' · 已解决' : ''}</span> <span class="small muted">${anchorLabel(n.anchor)} · ${relTime(n.at)}</span></span><span class="row"><button class="icon-btn" data-edit-note="${n.id}" title="编辑" aria-label="编辑">✎</button><button class="icon-btn" data-del-note="${n.id}" title="删除" aria-label="删除">×</button></span></div>
+        ${n.quote ? html`<div class="quote">${dehyphenate(n.quote).slice(0, 300)}</div>` : ''}
+        ${n.text ? html`<div>${n.text}</div>` : ''}
+        <div class="row"><button class="btn btn-sm btn-ghost" data-jump-note="${n.id}">回到原文</button>${n.type === 'question' && !n.resolved ? html`<button class="btn btn-sm btn-ghost" data-resolve="${n.id}">标为已解决</button>` : ''}</div>
+      </div>`;
+    })}`);
   }
 
   function renderKnowledge(body) {
@@ -246,7 +277,7 @@ export function mountAssistant(root, ctx) {
     if (b.dataset.stop) { const c = state.controllers.get(b.dataset.stop); if (c) c.abort(); }
     if (b.dataset.retry) {
       const ev = s.events.find(x => x.id === b.dataset.retry);
-      if (ev) { s.events = s.events.filter(x => x.id !== ev.id); store.save(); runAction(ev.action, ev.anchor || ev.quote ? { quote: ev.quote, anchor: ev.anchor, context: '' } : null, { question: ev.question, parentId: ev.parentId }); }
+      if (ev) { s.events = s.events.filter(x => x.id !== ev.id); store.save(); runAction(ev.action, ev.anchor || ev.quote ? { quote: ev.quote, anchor: ev.anchor, context: '' } : null, { question: ev.question, parentId: ev.parentId, retryPage: ev.scope === 'page' ? ev.anchor?.page : null }); }
     }
     if (b.dataset.del) {
       if (await confirmDialog({ title: '删除这条记录？', message: '回答和你的反馈都会删除。', confirmText: '删除', danger: true })) { s.events = s.events.filter(x => x.id !== b.dataset.del); store.save(); refresh(); }
@@ -270,18 +301,42 @@ export function mountAssistant(root, ctx) {
     const clear = $('#askClear', root);
     const att = $('#askAttach', root);
     const box = $('#askBox', root);
+    const scopeEl = $('#askScope', root);
+    if (!el || !box) return;
+
     if (state.image) {
+      if (scopeEl) scopeEl.hidden = true;
       att.hidden = false;
       render(att, html`<img src="${state.image.thumb || state.image.dataUrl}" alt="截图"><div class="ask-attach-main"><div class="small"><b>第 ${state.image.page} 页的截图</b> · 会和本页文字一起发给模型</div><div class="row" style="margin-top:4px"><button class="btn btn-sm btn-primary" data-img="explain">解释这张图</button><button class="btn btn-sm" data-img="translate">翻译图中文字</button><span class="small muted">或在下面输入问题</span></div></div><button class="icon-btn" data-img="clear" title="移除截图" aria-label="移除截图">×</button>`);
       box.placeholder = '针对这块截图提问…（Enter 发送）';
-      el.textContent = '截图提问：问题会针对上面的截图'; clear.hidden = true;
+      el.textContent = '截图提问：问题会针对上面的截图';
+      clear.hidden = true;
       return;
     }
-    att.hidden = true; att.innerHTML = '';
+    att.hidden = true;
+    att.innerHTML = '';
     box.placeholder = '提问，或针对上一条回答追问…（Enter 发送，Shift+Enter 换行）';
-    if (state.parent) { el.textContent = '追问：' + (state.parent.question || state.parent.quote || ACTION_NAMES[state.parent.action]).slice(0, 60); clear.hidden = false; }
-    else if (state.askContext && state.askContext.quote) { el.textContent = '选区：' + state.askContext.quote.slice(0, 60); clear.hidden = false; }
-    else { el.textContent = '没有选区：会把整篇论文发给模型，按全文提问'; clear.hidden = true; }
+
+    const activeSel = state.askContext || (!state.parent && ctx.getSelection?.());
+    scopeEl.hidden = !!activeSel?.quote || !canUsePageScope();
+    for (const button of $$('[data-scope]', scopeEl)) {
+      const active = button.dataset.scope === state.askScope;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    }
+    clear.hidden = !state.parent && !activeSel?.quote;
+    if (state.parent) {
+      el.textContent = '追问：' + (state.parent.question || state.parent.quote || ACTION_NAMES[state.parent.action]).slice(0, 60);
+    } else if (activeSel?.quote) {
+      el.textContent = '选区：' + activeSel.quote.slice(0, 60);
+    } else if (!scopeEl.hidden) {
+      const curPage = ctx.getCurrentPage?.();
+      el.textContent = state.askScope === 'page'
+        ? (curPage ? `第 ${curPage} 页（±1 页）` : '仅发当前页（±1 页）')
+        : '发送整篇论文全文';
+    } else {
+      el.textContent = '没有选区：会把整篇论文发给模型，按全文提问';
+    }
   }
 
   function sendImage(mode, question) {
@@ -292,7 +347,7 @@ export function mountAssistant(root, ctx) {
   }
 
   function attachImage(im) {
-    state.image = im; state.parent = null;
+    state.image = im; state.parent = null; state.askContext = null;
     if (ctx.onToggle) ctx.onToggle(true);
     updateAskCtx();
     $('#askBox', root).focus();
@@ -303,7 +358,7 @@ export function mountAssistant(root, ctx) {
     const question = box.value.trim();
     if (!question) return;
     if (state.image) { box.value = ''; sendImage('ask', question); return; }
-    const sel = state.askContext || (ctx.getSelection ? ctx.getSelection() : null);
+    const sel = state.askContext || (!state.parent && ctx.getSelection?.());
     runAction('ask', sel, { question, parentId: state.parent ? state.parent.id : null });
     box.value = '';
     state.parent = null; state.askContext = null;
@@ -311,11 +366,24 @@ export function mountAssistant(root, ctx) {
   }
 
   // Runs translate / explain / summarize / ask. sel = {quote, anchor, context} or null.
-  async function runAction(action, sel, { question = '', parentId = null, onUpdate = null, continuation = false, images = [], imageAnchor = null, imageMode = null, pageText = '', thumb = null } = {}) {
+  async function runAction(action, sel, { question = '', parentId = null, onUpdate = null, continuation = false, images = [], imageAnchor = null, imageMode = null, pageText = '', thumb = null, retryPage = null } = {}) {
     const p = paper();
     const s = store.state;
     const session = activeSession(s, p.id);
-    const ev = newEvent({ paperId: p.id, sessionId: session ? session.id : null, action, scope: images.length && imageAnchor ? 'image' : sel && sel.quote ? 'selection' : 'paper', quote: sel ? sel.quoteClean || sel.quote || '' : '', anchor: imageAnchor || (sel ? sel.anchor || null : null), question, parentId, status: 'streaming', hasImage: images.length > 0 });
+    const usePageScope = !images.length && !(sel && sel.quote) && action === 'ask' && (retryPage || state.askScope === 'page') && canUsePageScope();
+    const initialScope = images.length && imageAnchor ? 'image' : sel && sel.quote ? 'selection' : usePageScope ? 'page' : 'paper';
+    const ev = newEvent({
+      paperId: p.id,
+      sessionId: session ? session.id : null,
+      action,
+      scope: initialScope,
+      quote: sel ? sel.quoteClean || sel.quote || '' : '',
+      anchor: imageAnchor || (sel ? sel.anchor || null : null),
+      question,
+      parentId,
+      status: 'streaming',
+      hasImage: images.length > 0,
+    });
     if (thumb) { try { const blob = await (await fetch(thumb)).blob(); await dbPutThumb(ev.id, blob); } catch (err) { console.warn('缩略图保存失败', err); } }
     if (p.demo) { ev.response = demoAnswer(action, ev.quote, question); ev.status = 'demo'; ev.provider = 'demo'; ev.model = 'demo'; }
     else if (p.noAI) { ev.status = 'unavailable'; ev.error = '这篇论文已设置为不发送给 AI。可以在论文信息里修改。'; }
@@ -330,18 +398,34 @@ export function mountAssistant(root, ctx) {
     const controller = new AbortController();
     state.controllers.set(ev.id, controller);
     const parent = parentId ? s.events.find(x => x.id === parentId) : null;
-    // No selection: send the whole document so "整篇论文" questions and summaries have something to read.
     let document = '';
     let pageImages = [];
-    if (continuation) {
-      const parentEv = s.events.find(x => x.id === parentId);
-      if (parentEv && parentEv.docChars && ctx.getDocumentText) { try { document = (await ctx.getDocumentText()).text || ''; } catch {} }
-      ev.question = '继续上一条被截断的回答';
-    } else if (!images.length && !ev.quote && ['ask', 'summarize'].includes(action) && ctx.getDocumentText) {
-      try { const d = await ctx.getDocumentText(); document = d.text || ''; ev.docSource = d.source || ''; ev.docChars = document.length; } catch (err) { console.warn('全文提取失败', err); }
-      if (!document) { ev.status = 'unavailable'; ev.error = '没有可发送的论文内容：PDF 还没加载完成，或者这篇论文没有文字层（扫描件）。可以先切到文本视图粘贴原文。'; store.save(); refresh(); return ev; }
-      store.save(); refresh();
-      if (s.settings.attachPageImages && ctx.getPageImages) {
+    if (continuation) ev.question = '继续上一条被截断的回答';
+    const needsText = continuation ? parent?.docChars : !images.length && !ev.quote && ['ask', 'summarize'].includes(action);
+    if (needsText) {
+      // Never widen a page request when extraction fails or the PDF has no text layer.
+      const pageOnly = usePageScope || (continuation && parent.scope === 'page');
+      try {
+        const d = pageOnly
+          ? await ctx.getCurrentPageContext(retryPage || (continuation ? parent.anchor?.page : null))
+          : await ctx.getDocumentText();
+        document = d.text || '';
+        ev.docSource = d.source;
+        ev.docChars = document.length;
+        ev.scope = pageOnly ? 'page' : 'paper';
+        if (pageOnly && d.page) ev.anchor = { kind: 'pdf', page: d.page, quote: '', rects: [] };
+      } catch (err) { console.warn('论文文字提取失败', err); }
+      if (!document) {
+        state.controllers.delete(ev.id);
+        ev.status = 'unavailable';
+        ev.error = pageOnly ? '当前页及相邻页没有可用文字。可用截图提问，或手动选择全文。' : '暂无可发送的论文文字。请等 PDF 加载完成，扫描件可用截图提问。';
+        store.save();
+        refresh();
+        return ev;
+      }
+      store.save();
+      refresh();
+      if (!continuation && ev.scope === 'paper' && s.settings.attachPageImages && ctx.getPageImages) {
         const bodyEl = () => root.querySelector(`[data-event="${ev.id}"] .answer-body`);
         try {
           pageImages = await ctx.getPageImages((k, n) => { const b = bodyEl(); if (b) b.innerHTML = '<span class="muted">正在生成页面截图 ' + k + ' / ' + n + '…</span>'; });
@@ -349,9 +433,16 @@ export function mountAssistant(root, ctx) {
         } catch (err) { console.warn('页面截图失败', err); }
       }
     }
-    const user = images.length && imageMode
-      ? imagePrompt({ mode: imageMode, title: p.title, page: imageAnchor ? imageAnchor.page : '', pageText, question })
-      : userPrompt({ action, quote: ev.quote, context: sel ? sel.context || '' : '', title: p.title, question, parent, document, continuation }) + (pageImages.length ? PAGE_IMAGES_NOTE : '');
+    let user;
+    if (images.length && imageMode) {
+      user = imagePrompt({ mode: imageMode, title: p.title, page: imageAnchor ? imageAnchor.page : '', pageText, question });
+    } else if (ev.scope === 'page') {
+      // The document argument of userPrompt explicitly describes an entire paper.
+      user = document + '\n\n' + userPrompt({ action, title: p.title, question, parent, continuation });
+    } else {
+      user = userPrompt({ action, quote: ev.quote, context: sel?.context || '', title: p.title, question, parent, document, continuation });
+      if (pageImages.length) user += PAGE_IMAGES_NOTE;
+    }
     const allImages = images.length ? images : pageImages;
     const effort = action === 'translate' ? 'low' : (images.length && s.settings.ai.effort !== 'high') ? 'low' : s.settings.ai.effort;
     let buffer = '';
@@ -393,9 +484,14 @@ export function mountAssistant(root, ctx) {
   refresh();
 
   return {
-    runAction, refresh, setTab, focusAsk, attachImage,
+    runAction,
+    refresh,
+    setTab,
+    focusAsk,
+    attachImage,
+    updateContext: updateAskCtx,
     showEvent: id => reveal('thread', `[data-event="${id}"]`),
-    showNote: id => reveal('notes', `[data-note="${id}"]`),
+    showNote: id => { state.showHighlights = true; return reveal('notes', `[data-note="${id}"]`); },
     destroy() { state.destroyed = true; for (const c of state.controllers.values()) c.abort(); },
   };
 }

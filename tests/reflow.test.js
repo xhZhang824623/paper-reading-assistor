@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reflowPage, composePages, reflowLines } from '../src/domain/reflow.js';
+import { reflowPage, composePages, reflowLines, linesFromItems, orderLinesForReading, extractSmartOutline } from '../src/domain/reflow.js';
 import { textKey, translatable, chunkParagraphs, parseChunkAnswer, chunkPrompt } from '../src/domain/translate.js';
 
 test('reflowPage joins wrapped lines, keeps headings and breaks on short final lines', () => {
@@ -45,4 +45,69 @@ test('reflowLines uses indents, gaps and font size when geometry is present', ()
   ]);
   assert.equal(paras[0].heading, true);
   assert.equal(paras[2].lines.length, 3);
+});
+
+test('PDF items split on gutters, wide PDF.js spaces, table gaps and backward jumps', () => {
+  const item = (str, x, width, y = 600) => ({ str, width, height: 10, transform: [10, 0, 0, 10, x, y] });
+  const lines = linesFromItems([
+    item('Left', 40, 30), item(' ', 70, 4), item('column', 74, 170),
+    item(' ', 244, 76), item('Right column', 320, 135),
+    item('Table cell', 482, 58), item('Next row', 40, 60, 598),
+  ], (x, y) => [x, 800 - y]);
+  assert.deepEqual(lines.map(l => l.text), ['Left column', 'Right column', 'Table cell', 'Next row']);
+  assert.equal(lines[0].w, 204);
+  assert.equal(lines[0].y, 191.5);
+});
+
+const line = (text, x, y, w = 225, h = 10) => ({ text, x, y, w, h });
+const layout = { pageWidth: 600 };
+
+test('spanning abstract, caption and footer separate independent column bands', () => {
+  const lines = [
+    line('Spanning title for the study', 60, 15, 480, 16),
+    line('Abstract', 275, 45, 50, 12),
+    line('We describe a new framework for alignment between modalities', 70, 64, 460),
+    line('and evaluate it.', 70, 76, 90),
+    line('Upper right', 320, 105), line('Upper left', 50, 105),
+    line('comes first.', 50, 117), line('comes second.', 320, 117),
+    line('Figure 1. The whole model.', 50, 150, 500),
+    line('Lower left', 50, 192), line('Lower right', 320, 192),
+    line('comes third.', 50, 204), line('comes last.', 320, 204),
+    line('This footer spans two columns.', 50, 255, 500),
+  ];
+  const paras = reflowLines(lines, layout);
+  assert.deepEqual(paras.map(p => p.column), ['full', 'full', 'full', 'left', 'right', 'full', 'left', 'right', 'full']);
+  assert.deepEqual(paras.map(p => p.text), [
+    lines[0].text, 'Abstract', lines[2].text + ' and evaluate it.',
+    'Upper left comes first.', 'Upper right comes second.', lines[8].text,
+    'Lower left comes third.', 'Lower right comes last.', lines.at(-1).text,
+  ]);
+  assert.ok(paras[1].heading);
+  assert.equal(paras[5].heading, false);
+});
+
+test('a hyphenated word continues from bottom left to top right, even on dense pages', () => {
+  const lines = [];
+  for (let i = 0; i < 12; i++) {
+    lines.push(line(i === 11 ? 'segmen-' : 'left', 50, 100 + i * 12));
+    lines.push(line(i === 0 ? 'tation' : 'right', 320, 100 + i * 12));
+  }
+  const paras = reflowLines(lines, layout);
+  assert.equal(paras.length, 1);
+  assert.ok(paras[0].text.includes('left segmentation right'));
+  assert.equal(paras[0].column, 'left');
+  assert.equal(paras[0].lines.length, 24);
+});
+
+test('single-column pages stay single, and smart outline ignores repeated headers', () => {
+  const lines = [line('Running title', 50, 5, 500, 14), line('2.1 Evaluation', 50, 110, 180, 12),
+    line('This method uses a single wide column for the entire article.', 50, 136, 500),
+    line('It continues as normal.', 50, 148, 180)];
+  assert.equal(orderLinesForReading(lines, layout).twoColumn, false);
+  const pages = [1, 2, 3].map(page => ({
+    page, height: 800, paras: reflowLines(lines.map((l, i) => i === 1 ? { ...l, text: page + '.1 Evaluation' } : l), layout),
+  }));
+  assert.deepEqual(extractSmartOutline(pages).map(e => [e.title, e.page, e.level]), [
+    ['1.1 Evaluation', 1, 1], ['2.1 Evaluation', 2, 1], ['3.1 Evaluation', 3, 1],
+  ]);
 });
