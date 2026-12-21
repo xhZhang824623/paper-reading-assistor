@@ -43,6 +43,32 @@ body[data-theme="warm"] {
   --selection: #e9dfc6;
   --hl: #ffe9a3;
 }
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #10161d;
+  --surface: #19222c;
+  --surface-2: #222f3b;
+  --ink: #e4ebf1;
+  --ink-2: #c5d2de;
+  --muted: #a2b2c2;
+  --line: #314150;
+  --line-2: #495d70;
+  --accent: #79d5ce;
+  --accent-ink: #0c302f;
+  --accent-soft: #1d4046;
+  --warn: #ffc28c;
+  --warn-soft: #493426;
+  --danger: #ff9d9c;
+  --danger-soft: #492931;
+  --ok: #86d8aa;
+  --ok-soft: #1b4035;
+  --hl: #6c561b;
+  --hl-strong: #efc956;
+  --hl-comment: #264b77;
+  --selection: #285661;
+  --shadow: 0 6px 28px rgba(0,0,0,.38);
+}
+
 body[data-font="small"] { --article-size: 15px; }
 body[data-font="large"] { --article-size: 19px; }
 

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { paragraphize, locateQuote, segmentText, marksForParagraph, makeTextAnchor, resolveTextAnchor, makePdfAnchor } from '../src/domain/anchors.js';
+import { paragraphize, locateQuote, segmentText, marksForParagraph, makeTextAnchor, resolveTextAnchor, makePdfAnchor, anchorLabel, dehyphenate,
+  detectReferenceAt, findBibEntries, findCitingContexts, findTargetCaption, searchPage, highlightColorMeta } from '../src/domain/anchors.js';
 
 const text = 'Alpha beta gamma.\n\nBeta again here. Beta twice.\n\n  Third para.  ';
 
@@ -52,4 +53,59 @@ test('pdf anchors round rects and capture context', () => {
   assert.equal(a.page, 3);
   assert.equal(a.rects[0].x, 0.1235);
   assert.ok(a.prefix.endsWith('beta '));
+});
+
+test('multi-page highlights keep a joined quote and normalized rectangles for both pages', () => {
+  const quote = dehyphenate('A segmen-\ntation experiment.');
+  const rect = { x: 0.123456, y: 0.92, w: 0.25, h: 0.019 };
+  const a = makePdfAnchor({ page: 1, endPage: 2, quote, rects: [rect],
+    pageText: 'Before ' + quote + ' After', extraPages: [{ page: 2, rects: [{ ...rect, y: 0.08004 }] }] });
+  assert.equal(a.quote, 'A segmentation experiment.');
+  assert.equal(a.prefix, 'Before ');
+  assert.equal(a.suffix, ' After');
+  assert.equal(a.extraPages[0].rects[0].y, 0.08);
+  assert.equal(anchorLabel(a), '第 1–2 页');
+  assert.equal(highlightColorMeta('red').label, '存疑/局限');
+  assert.equal(highlightColorMeta('unknown').id, 'yellow');
+});
+
+const page = (n, ...texts) => ({ page: n, width: 600, height: 800,
+  lines: texts.map((text, i) => ({ text, x: 60, y: 80 + i * 12, w: 240, h: 10 })) });
+
+test('numeric citations resolve the clicked number, expand ranges and collect complete entries', () => {
+  const body = page(1, '[12] was compared with previous work.', 'See [4, 12] and [5–7].');
+  const ref = detectReferenceAt(body.lines[1].text, 9);
+  assert.deepEqual(ref.nums, [4, 12]);
+  assert.equal(ref.primary, 12);
+  assert.deepEqual(detectReferenceAt('[5–7]', 2).nums, [5, 6, 7]);
+  assert.equal(detectReferenceAt('See [12] and legend', 17), null);
+  const pages = [body, page(8, 'References', '[4] A first publication.', '[12]', 'A multi-'),
+    page(9, 'page entry.', '[13] Another publication.', 'Appendix')];
+  assert.deepEqual(findBibEntries(pages, ref.nums).map(e => [e.page, e.text]), [
+    [8, '[4] A first publication.'], [8, '[12] A multipage entry.'],
+  ]);
+  assert.deepEqual(findBibEntries(pages, [5]), []);
+  assert.ok(findCitingContexts(pages, 6)[0].includes('See [4, 12]'));
+});
+
+test('figure, table and equation links prefer definitions over prose mentions', () => {
+  const pages = [page(1, 'Figure 3 shows the results.', 'Table 1 lists the errors.', 'See Eq. (4)'),
+    page(3, 'Figure 3. The pipeline.', 'Two stages.', 'Table I: Accuracy.'),
+    page(6, 'f(x) = x + 2', '(4)')];
+  const fig = findTargetCaption(pages, detectReferenceAt('Fig. 3', 5));
+  assert.equal(fig.page, 3);
+  assert.equal(fig.snippet, 'Figure 3. The pipeline. Two stages.');
+  assert.equal(findTargetCaption(pages, detectReferenceAt('Table 1', 3)).page, 3);
+  assert.equal(findTargetCaption(pages, detectReferenceAt('Eq. (4)', 4)).page, 6);
+  assert.equal(findTargetCaption(pages, detectReferenceAt('Figure 7', 1)), null);
+});
+
+test('PDF search counts repeated occurrences and joins words across line breaks', () => {
+  const pg = page(4, 'A segmen-', 'tation model. Model selection.');
+  assert.equal(searchPage(pg, 'Segmentation Model')[0].page, 4);
+  const hits = searchPage(pg, 'MODEL');
+  assert.equal(hits.length, 2);
+  assert.ok(hits[0].rect.x < hits[1].rect.x);
+  assert.equal(hits[1].rect.y, 92 / 800);
+  assert.deepEqual(searchPage(pg, ' '), []);
 });
