@@ -265,6 +265,249 @@ class Browser(unittest.TestCase):
         self.assertEqual(len(self.disk()['papers']),1)
         self.assertEqual(self.disk()['notes'][0]['text'],'second')
 
+    def first_library(self, p, name='incoming'):
+        """Seed one independent, unlinked library, including all four IDB buckets."""
+        content = pdf(name, 3)
+        p.evaluate("""async ({name,bytes})=>{
+            const db=await import('/src/state/db.js')
+            const {emptyState,newPaper,newNote,newReview,newEvent}=await import('/src/state/schema.js')
+            db.setDbStorageMode('indexeddb')
+            const s=emptyState()
+            s.papers.push(newPaper({id:'p',title:name,hasPdf:true}))
+            s.notes.push(newNote({id:'n',paperId:'p',type:'comment',text:name,quote:'previous',
+                anchor:{kind:'pdf',page:1,rects:[{x:.1,y:.1,w:.15,h:.02}]}}))
+            s.events.push(newEvent({id:'e',paperId:'p',response:name}))
+            s.reviews.p=newReview('p')
+            s.reviews.p.human.summary=name
+            await db.dbPut('p',new Blob([new Uint8Array(bytes)],{type:'application/pdf'}))
+            await db.dbPutText('p',{pages:[name]})
+            await db.dbPutTranslation('p',{map:{a:name}})
+            await db.dbPutThumb('e',new Blob(['thumb-'+name]))
+            localStorage.removeItem('paper-reading-meta-v2')
+            localStorage.setItem('paper-reading-v2', JSON.stringify(s))
+            await db.dbPutAppState(s)
+        }""", {'bytes': list(content), 'name': name})
+        return content
+
+    def first_edit(self, p):
+        p.evaluate("""async()=>{
+            const {newNote}=await import('/src/state/schema.js')
+            st.state.notes.push(newNote({id:'highlight',paperId:'p',type:'highlight',quote:'added',
+                color:'blue',anchor:{kind:'pdf',page:1,rects:[{x:.1,y:.2,w:.15,h:.02}]}}))
+            st.state.settings.theme='dark'
+            st.state.settings.pdfNight=true
+            st.save()
+            await st.flush()
+        }""")
+
+    def first_mouse_edit(self, p):
+        p.evaluate("location.hash='#/read/p'")
+        line = 'Unique1 line 0 in column 40.'
+        span = p.locator('.pdf-page[data-page="1"] .textLayer span').filter(has_text=line)
+        expect(span).to_be_visible()
+        span.scroll_into_view_if_needed()
+        box = span.bounding_box()
+        y = box['y'] + box['height'] / 2
+        p.mouse.move(box['x'] + 1, y)
+        p.mouse.down()
+        p.mouse.move(box['x'] + box['width'] - 1, y, steps=12)
+        p.mouse.up()
+        expect(p.locator('#selToolbar')).to_be_visible()
+        self.assertEqual(p.evaluate('getSelection().toString().trim()'), line)
+        p.locator('#highlightColors [data-color=blue]').click()
+        expect(p.locator('.pdf-hl.hl-blue')).to_have_count(1)
+        p.locator('#nightBtn').click()
+        p.evaluate("async()=>{st.state.settings.theme='dark';st.save();await st.flush()}")
+        return line
+
+    def check_first_library(self, p, content, expected=1, quote='added'):
+        p.wait_for_function("st._remoteReady && !st._connecting && st.syncStatus==='synced'", timeout=10000)
+        state = self.disk()
+        files = self.data/'files'
+        print(self._testMethodName, 'disk papers', len(state['papers']), 'notes', len(state['notes']),
+              'PDF per paper', [(files/'pdf'/x['id']).exists() for x in state['papers']], flush=True)
+        self.assertEqual(len(state['papers']), expected)
+        self.assertEqual(len(state['notes']), expected + 1)
+        self.assertEqual(len([e for e in state['events'] if e['response'] in content]), expected)
+        if quote != 'added':
+            self.assertTrue(any(e['action']=='highlight' and e['quote']==quote for e in state['events']))
+        self.assertEqual(len(state['reviews']), expected)
+        self.assertEqual(state['settings']['theme'], 'dark')
+        self.assertTrue(state['settings']['pdfNight'])
+        for paper in state['papers']:
+            key, name = paper['id'], paper['title']
+            self.assertEqual((files/'pdf'/key).read_bytes(), content[name])
+            self.assertEqual(json.loads((files/'texts'/key).read_text())['pages'], [name])
+            self.assertEqual(json.loads((files/'translations'/key).read_text())['map']['a'], name)
+            event, = [e for e in state['events'] if e['paperId']==key and e['response']==name]
+            self.assertEqual((files/'thumbs'/event['id']).read_text(), 'thumb-'+name)
+            self.assertEqual(state['reviews'][key]['human']['summary'], name)
+            notes = [n for n in state['notes'] if n['paperId']==key]
+            self.assertEqual([n['text'] for n in notes if n['type']=='comment'], [name])
+            if name == 'incoming':
+                self.assertIn(quote, [n['quote'] for n in notes])
+                incoming = key
+
+        for client in (p, self.tab()):
+            client.evaluate("location.hash='#/library'")
+            expect(client.locator('#view [data-open]')).to_have_count(expected)
+            client.locator(f'#view [data-open="{incoming}"]').click()
+            expect(client.locator('#pageTotal')).to_have_text('3')
+            expect(client.locator('.pdf-page[data-page="1"] canvas')).to_be_visible()
+            expect(client.locator('.pdf-hl.comment')).to_have_count(1)
+            expect(client.locator('.pdf-hl.hl-blue')).to_have_count(1)
+            expect(client.locator('#nightBtn')).to_have_attribute('aria-pressed','true')
+            client.evaluate("st.flush()")
+        self.assertEqual(len(self.disk()['papers']), expected)
+
+    def first_fault(self, fault, recovery, existing=False):
+        p = self.page
+        content = {}
+        if existing:
+            content['other'] = self.first_library(p, 'other')
+            p.reload()
+            self.boot(p)
+            p = self.tab()
+        content['incoming'] = self.first_library(p)
+
+        def fail(route):
+            if route.request.method == 'GET':
+                route.continue_()
+            elif fault == 'lost':
+                self.assertEqual(route.fetch().status, 200)
+                route.abort()
+            else:
+                route.fulfill(status=503, json={})
+
+        url = self.base+'api/storage/state'
+        p.route(url, fail)
+        p.reload()
+        self.boot(p)
+        self.assertEqual(p.evaluate('st.syncStatus'), 'error')
+        self.assertEqual((self.data/'state.json').exists(), existing or fault=='lost')
+        if existing:
+            # Until the remapped state is confirmed, the reader still uses the
+            # original ID. It must resolve to this browser's own document.
+            local = p.evaluate("""async()=>{
+                const db=await import('/src/state/db.js')
+                return [...new Uint8Array(await (await db.dbGet('p')).arrayBuffer())]
+            }""")
+            self.assertEqual(bytes(local), content['incoming'])
+        quote = 'added'
+        if recovery == 'reload-first':
+            p.unroute(url)
+            p.reload()
+            self.boot(p)
+            self.first_edit(p)
+        else:
+            if recovery == 'mouse':
+                quote = self.first_mouse_edit(p)
+            else:
+                self.first_edit(p)
+            p.unroute(url)
+            if recovery == 'reload':
+                p.reload()
+                self.boot(p)
+        self.check_first_library(p, content, len(content), quote)
+
+    def test_first_rejected_mouse_highlight(self):
+        self.first_fault(503, 'mouse')
+
+    def test_first_rejected_retry(self):
+        self.first_fault(503, 'automatic')
+
+    def test_first_rejected_reload(self):
+        self.first_fault(503, 'reload')
+
+    def test_first_lost_retry(self):
+        self.first_fault('lost', 'automatic')
+
+    def test_first_lost_reload(self):
+        self.first_fault('lost', 'reload')
+
+    def test_first_lost_reload_before_edit(self):
+        self.first_fault('lost', 'reload-first')
+
+    def test_first_lost_independent_collision(self):
+        self.first_fault('lost', 'reload', existing=True)
+
+    def test_first_rejected_independent_collision(self):
+        self.first_fault(503, 'reload', existing=True)
+
+    def test_first_interrupted_answer(self):
+        p = self.page
+        content = self.first_library(p)
+        status = self.base+'api/storage/status'
+        ctx = p.context
+        ctx.route(status, lambda r:r.fulfill(status=404))
+        p.reload()
+        self.boot(p)
+        p.evaluate("""async()=>{
+            st.state.events[0].status='streaming'
+            st.save()
+            await st.flush()
+        }""")
+        p.close()
+        p = self.tab(ctx)
+        self.assertEqual(p.evaluate("st.state.events[0].status"), 'error')
+        self.first_edit(p)
+        ctx.unroute(status)
+        p.reload()
+        self.boot(p)
+        self.check_first_library(p, {'incoming':content})
+        self.assertEqual(self.disk()['events'][0]['status'], 'error')
+
+    def test_first_edit_during_upload(self):
+        p = self.page
+        content = self.first_library(p)
+        status = self.base+'api/storage/status'
+        p.route(status, lambda r:r.fulfill(status=404))
+        p.reload()
+        self.boot(p)
+        p.evaluate("async()=>{st.save();await st.flush()}")
+        edited = []
+        pdf_puts = []
+        p.on('request', lambda r: pdf_puts.append(r.url) if r.method=='PUT' and '/files/pdf/' in r.url else None)
+
+        # A request barrier fixes the order even on a fast machine. Do not release
+        # the actual PDF PUT until the new highlight is in browser storage.
+        def upload(route):
+            self.assertTrue(p.evaluate("st._connecting && !st._remoteReady"))
+            self.assertFalse((self.data/'state.json').exists())
+            self.first_edit(p)
+            edited.append(p.evaluate("""async()=>
+                (await (await import('/src/state/db.js')).dbGetAppState()).notes.length"""))
+            route.continue_()
+
+        p.route(self.base+'api/storage/files/pdf/p', upload, times=1)
+        p.unroute(status)
+        p.evaluate("window.dispatchEvent(new Event('online'))")
+        self.check_first_library(p, {'incoming':content})
+        self.assertEqual(edited, [2])
+        self.assertEqual(len(pdf_puts), 1)
+
+    def test_first_multiple_pending(self):
+        p = self.page
+        content = self.first_library(p)
+        p.evaluate("""async()=>{
+            const db=await import('/src/state/db.js')
+            const {emptyState,newNote}=await import('/src/state/schema.js')
+            const state=await db.dbGetAppState()
+            for(let i=0;i<3;i++){
+                if(i===1) state.notes.push(newNote({id:'highlight',paperId:'p',quote:'added',
+                    color:'blue',anchor:{kind:'pdf',page:1,rects:[{x:.1,y:.2,w:.15,h:.02}]}}))
+                if(i===2) Object.assign(state.settings,{theme:'dark',pdfNight:true})
+                await db.dbPutAppState(state,Date.now(),false,{writer:'previous-'+i,seq:1,at:i,
+                    legacy:true,staticFiles:i===0,state,base:emptyState()})
+            }
+        }""")
+        writes = []
+        p.on('request', lambda r: writes.append(r.url) if r.method=='PUT' and r.url.endswith('/state') else None)
+        p.reload()
+        self.boot(p)
+        self.assertEqual(len(writes),1)
+        self.check_first_library(p, {'incoming':content})
+
     def test_migration(self):
         for i,p in enumerate((self.page, self.tab())):
             p.evaluate("""async i=>{

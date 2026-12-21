@@ -214,6 +214,9 @@ export function dbPending() {
   return withStore('readonly', s => s.getAll(IDBKeyRange.bound('pending:', 'pending:￿')), APP_STATE);
 }
 
+// A migration checkpoint must never write an older snapshot over live edits.
+export const dbStageMigration = entry => idbPut(APP_STATE, 'pending:' + entry.writer, entry);
+
 export function dbAcknowledge(entry) {
   return withStore('readwrite', s => {
     const key = 'pending:' + entry.writer;
@@ -222,12 +225,17 @@ export function dbAcknowledge(entry) {
   }, APP_STATE);
 }
 
-export async function dbMigrateLocalFilesToServer(state, files = {}) {
+export async function dbMigrateLocalFilesToServer(state, files = {}, confirmed = null) {
   if (!hasIndexedDB()) return { migrated: 0 };
+  // A follow-up edit must not upload a confirmed PDF again. New papers,
+  // attachments added to metadata-only rows and new events still carry files.
+  const papers = new Set(confirmed?.papers.filter(p => p.hasPdf).map(p => p.id));
+  const events = new Set(confirmed?.events.map(e => e.id));
   let migrated = 0;
   for (const bucket of FILE_BUCKETS) {
     const name = bucket === THUMBS ? 'events' : 'papers';
     for (const {id} of state[name]) {
+      if ((name === 'events' ? events : papers).has(id)) continue;
       const key = files[name]?.[id] ?? id;
       const value = await idbGet(bucket, key);
       if (value == null) continue;

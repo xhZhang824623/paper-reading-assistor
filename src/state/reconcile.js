@@ -9,19 +9,30 @@ const byId = rows => new Map(rows.map(row => [row.id, row]));
 
 // Two independent pre-sync libraries may use the very same primary keys.
 // Rename the incoming graph before uploading any objects, including thumbs.
-export function prepareMigration(state, directory) {
+export function prepareMigration(state, directory, previous = {}) {
+  const renames = {};
+  for (const name of collections) {
+    const ids = new Map(previous[name]);
+    const existing = byId(directory?.[name] || []);
+    for (const row of state[name]) {
+      if (!row.demo && !ids.has(row.id) && existing.has(row.id)) ids.set(row.id, uid());
+    }
+    renames[name] = [...ids];
+  }
+  return renames;
+}
+
+// The same assignments apply to the baseline, later edits and file keys.
+// Applying an existing assignment never allocates another ID.
+export function remapMigration(state, renames) {
   const copy = structuredClone(state);
   const files = { papers: {}, events: {} };
   const ids = {};
   for (const name of collections) {
-    ids[name] = new Map();
-    const existing = byId(directory?.[name] || []);
+    ids[name] = new Map(renames[name]);
     for (const row of copy[name]) {
       const old = row.id;
-      if (existing.has(old) && !row.demo) {
-        row.id = uid();
-        ids[name].set(old, row.id);
-      }
+      row.id = ids[name].get(old) || old;
       if (files[name]) files[name][row.id] = old;
     }
   }
