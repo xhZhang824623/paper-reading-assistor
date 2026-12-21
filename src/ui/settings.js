@@ -1,10 +1,34 @@
-import { store } from '../state/store.js';
-import { $, $$, html, raw, render, toast, confirmDialog, download } from './dom.js';
+import { store, KEY_V2, KEY_KEYS_V2, KEY_META_V2 } from '../state/store.js';
+import { $, html, raw, render, toast, confirmDialog, download } from './dom.js';
 import { PROVIDERS, EFFORTS, aiReady, testConnection, providerConfig } from '../ai/adapter.js';
 import { AI_PROVIDERS, newPaper } from '../state/schema.js';
 import { exportJSON, mergeImport, knowledgeMarkdown } from '../domain/export.js';
 import { demoPaper } from '../data/demo-paper.js';
 import { applySettings } from '../main.js';
+
+let unsub = null;
+
+export function destroy() {
+  if (unsub) {
+    unsub();
+    unsub = null;
+  }
+}
+
+function formatSyncStatus() {
+  const isDropbox = store.storageMode === 'dropbox-local';
+  if (store.syncStatus === 'error' && store.lastSaveError) {
+    return `同步失败：${store.lastSaveError.message || '请检查本地服务是否运行'}`;
+  }
+  if (store.syncStatus === 'syncing') {
+    return isDropbox ? '正在写入本地目录…' : '正在写入浏览器 IndexedDB…';
+  }
+  if (store.lastSyncedAt) {
+    const t = new Date(store.lastSyncedAt).toLocaleString('zh-CN', { hour12: false });
+    return `${isDropbox ? '本地目录' : '浏览器'}已同步（${t}）`;
+  }
+  return isDropbox ? '已连接本地目录（尚无新变更写入）· API Key 仅存本机浏览器' : '本机就绪 · API Key 仅存本机浏览器';
+}
 
 // A real dropdown of known models plus a "自定义" entry that reveals a text box.
 function modelSelect(meta, attr, id, value, optional = false) {
@@ -34,19 +58,24 @@ function providerPanel(s, id) {
 }
 
 export async function show(container) {
+  destroy();
   const s = store.state;
   const ai = s.settings.ai;
+  const isDropbox = store.storageMode === 'dropbox-local';
+  const rawDir = store.storageDataDir || 'data';
+  const dirDisplay = rawDir.endsWith('/') ? rawDir : rawDir + '/';
+
   let storageLine = '';
   try { if (navigator.storage && navigator.storage.estimate) { const est = await navigator.storage.estimate(); storageLine = `浏览器已用约 ${(est.usage / 1048576).toFixed(1)} MB，配额约 ${(est.quota / 1073741824).toFixed(1)} GB`; } } catch {}
   const jsonSize = (JSON.stringify(s).length / 1024).toFixed(0);
 
   render(container, html`<div class="page">
-    <div class="page-head"><div><h1>设置</h1><p>只放能改的东西。数据保存在当前浏览器；清除浏览器数据会丢失，记得定期导出备份。</p></div></div>
+    <div class="page-head"><div><h1>设置</h1><p>${isDropbox ? `论文与阅读记录保存在本地目录。API Key 只保存在当前浏览器。` : '数据保存在当前浏览器的 IndexedDB 中。清除浏览器数据前，请先导出备份。'}</p></div></div>
     <div class="settings-grid">
       <section class="card"><h2>阅读</h2>
         <div class="form-grid">
           <div class="field"><label>正文字号</label><select id="setFont"><option value="small" ${s.settings.fontSize === 'small' ? 'selected' : ''}>小（15px）</option><option value="medium" ${s.settings.fontSize === 'medium' ? 'selected' : ''}>中（17px）</option><option value="large" ${s.settings.fontSize === 'large' ? 'selected' : ''}>大（19px）</option></select></div>
-          <div class="field"><label>配色</label><select id="setTheme"><option value="light" ${s.settings.theme === 'light' ? 'selected' : ''}>清爽</option><option value="warm" ${s.settings.theme === 'warm' ? 'selected' : ''}>暖色</option></select></div>
+          <div class="field"><label>配色</label><select id="setTheme"><option value="light" ${s.settings.theme === 'light' ? 'selected' : ''}>清爽</option><option value="warm" ${s.settings.theme === 'warm' ? 'selected' : ''}>暖色</option><option value="dark" ${s.settings.theme === 'dark' ? 'selected' : ''}>深色（夜间护眼）</option></select></div>
           <div class="field full"><label>我的研究方向（会放进提示词，让解释更贴近）</label><input id="setResearch" value="${s.settings.research}" placeholder="例如：手术机器人、医学影像分割"></div>
           <div class="field full"><label class="checkbox"><input type="checkbox" id="setAutoVocab" ${s.settings.autoVocab ? 'checked' : ''}> 查过的单词自动进生词本（不自动排入复习；默认关闭，建议手动点「加入生词本」只收真正想记的词）</label></div>
           <div class="field full"><label>解释风格</label><select id="setLevel"><option value="novice" ${s.settings.readerLevel !== 'peer' ? 'selected' : ''}>面向非本领域读者：先类比和直观解释，再引入术语和公式</option><option value="peer" ${s.settings.readerLevel === 'peer' ? 'selected' : ''}>面向同领域研究者：直接用术语和公式，少类比</option></select></div>
@@ -55,7 +84,7 @@ export async function show(container) {
       </section>
 
       <section class="card"><h2>AI（个人模式）</h2>
-        <div class="note-banner" style="margin-bottom:12px">个人模式直接从浏览器调用各平台接口，API Key 只保存在这台电脑的浏览器里，不经过任何服务器。只在自己的电脑上使用；不要在共用电脑上填写。每次调用按各平台计费。</div>
+        <div class="note-banner" style="margin-bottom:12px">个人模式直接从浏览器调用各平台接口，API Key 只保存在这台电脑的浏览器里，绝不写入本地同步目录或服务器。只在自己的电脑上使用；不要在共用电脑上填写。每次调用按各平台计费。</div>
         <div class="form-grid">
           <div class="field"><label class="checkbox" style="margin-top:22px"><input type="checkbox" id="setAiEnabled" ${ai.enabled ? 'checked' : ''}> 启用 AI（翻译、解释、提问、复盘草稿）</label></div>
           <div class="field"><label>当前使用的平台</label><select id="setProvider">${AI_PROVIDERS.map(id => html`<option value="${id}" ${ai.provider === id ? 'selected' : ''}>${PROVIDERS[id].label}${ai.providers[id].apiKey ? '' : '（未填 Key）'}</option>`)}</select></div>
@@ -68,11 +97,27 @@ export async function show(container) {
       </section>
 
       <section class="card"><h2>数据</h2>
-        <dl class="kv"><dt>记录大小</dt><dd>${jsonSize} KB（不含 PDF）</dd>${storageLine ? html`<dt>浏览器存储</dt><dd>${storageLine}</dd>` : ''}<dt>论文 / 笔记 / 记录</dt><dd>${s.papers.length} / ${s.notes.length} / ${s.events.length}</dd></dl>
-        <div class="row" style="margin-top:12px"><button class="btn" id="exportJson">导出全部记录（JSON）</button><button class="btn" id="importJson">从备份恢复…</button><button class="btn" id="exportKnowledge">导出知识（Markdown）</button></div>
+        <dl class="kv">
+          <dt>存储模式</dt>
+          <dd style="overflow-wrap:anywhere">${isDropbox ? `Dropbox 本地目录同步（${dirDisplay}）` : '浏览器 IndexedDB'}</dd>
+          <dt>最近同步状态</dt>
+          <dd id="syncStatusText" aria-live="polite">${formatSyncStatus()}</dd>
+          <dt>记录大小</dt>
+          <dd>${jsonSize} KB（不含 PDF）</dd>
+          ${storageLine ? html`<dt>浏览器存储</dt><dd>${storageLine}</dd>` : ''}
+          <dt>论文 / 笔记 / 记录</dt>
+          <dd>${s.papers.length} / ${s.notes.length} / ${s.events.length}</dd>
+        </dl>
+        <div class="row" style="margin-top:12px;flex-wrap:wrap">
+          ${isDropbox ? html`<button class="btn btn-primary" type="button" id="reloadLocalDir">立即从本地目录重新加载</button>` : ''}
+          <button class="btn" id="exportJson">导出全部记录（JSON）</button>
+          <button class="btn" id="importJson">从备份恢复…</button>
+          <button class="btn" id="exportKnowledge">导出知识（Markdown）</button>
+        </div>
         <input type="file" id="importFile" accept="application/json,.json" hidden>
-        <p class="hint" style="margin-top:8px">JSON 备份包含 API Key 以外的全部记录，不包含 PDF 文件。恢复时只添加本机没有的记录，不覆盖已有内容；没有 PDF 的论文会标为「无 PDF」，重新导入同一个文件即可关联。</p>
-        <div class="row" style="margin-top:12px">${s.papers.some(p => p.demo) ? html`<button class="btn" id="removeDemo">删除教学示例</button>` : html`<button class="btn" id="restoreDemo">恢复教学示例</button>`}<button class="btn btn-danger" id="wipeAll">清空本机全部数据…</button></div>
+        ${isDropbox ? html`<p class="hint">此处显示本地目录的读写状态。请在 Dropbox 客户端确认两台电脑同步完成后再重新加载，避免同时编辑。</p>` : ''}
+        <p class="hint">JSON 备份包含阅读记录，不含 API Key 和 PDF。恢复时只添加缺少的记录，已有内容保持不变。可重新导入同一份 PDF 关联论文。</p>
+        <div class="row" style="margin-top:12px">${s.papers.some(p => p.demo) ? html`<button class="btn" id="removeDemo">删除教学示例</button>` : html`<button class="btn" id="restoreDemo">恢复教学示例</button>`}<button class="btn btn-danger" id="wipeAll">${isDropbox ? '清除浏览器缓存和密钥…' : '清空本机全部数据…'}</button></div>
       </section>
 
       <section class="card"><h2>Notion 归档</h2>
@@ -81,10 +126,19 @@ export async function show(container) {
       </section>
 
       <section class="card"><h2>关于这个版本</h2>
-        <dl class="kv"><dt>版本</dt><dd>0.2 个人版</dd><dt>真实的</dt><dd>PDF 导入与去重、PDF.js 划词与高亮、文本片段标注、阅读会话、笔记、知识条目（概念 / 生词 / 表达）与间隔复习、全文翻译（本机缓存）、截图提问、复盘与导出、从旧版迁移、多平台 AI 调用（Anthropic / DeepSeek / OpenAI 兼容）</dd><dt>没有的</dt><dd>登录、云同步、Notion 自动写入、OCR</dd></dl>
+        <dl class="kv"><dt>版本</dt><dd>0.2 个人版</dd><dt>真实的</dt><dd>PDF 导入与去重、PDF.js 划词与高亮、文本片段标注、阅读会话、笔记、知识条目（概念 / 生词 / 表达）与间隔复习、全文翻译（本地缓存）、截图提问、复盘与导出、从旧版迁移、Dropbox 本地目录同步（data/）与 IndexedDB 大容量存储、多平台 AI 调用（Anthropic / DeepSeek / OpenAI 兼容）</dd><dt>没有的</dt><dd>登录、外部云服务器同步、Notion 自动写入、OCR</dd></dl>
       </section>
     </div>
   </div>`);
+
+  unsub = store.subscribe(type => {
+    if (type === 'save' || type === 'sync' || type === 'save-failed') {
+      const el = $('#syncStatusText', container);
+      if (el) el.textContent = formatSyncStatus();
+    }
+  });
+
+  const page = $('.page', container);
 
   const saveReading = () => {
     s.settings.fontSize = $('#setFont').value;
@@ -98,7 +152,7 @@ export async function show(container) {
   $('#setFont').onchange = saveReading; $('#setTheme').onchange = saveReading; $('#setResearch').onchange = saveReading; $('#setLevel').onchange = saveReading; $('#setAutoVocab').onchange = saveReading;
 
   const readModel = sel => { const el = $(sel); if (!el) return ''; if (el.value !== '__custom__') return el.value.trim(); const custom = el.parentElement.querySelector('[data-custom-model]'); return custom ? custom.value.trim() : ''; };
-  container.addEventListener('change', e => {
+  page.addEventListener('change', e => {
     const sel = e.target.closest('[data-select-model]');
     if (!sel) return;
     const custom = sel.parentElement.querySelector('[data-custom-model]');
@@ -123,7 +177,7 @@ export async function show(container) {
     const top = container.scrollTop;
     show(container).then(() => { container.scrollTop = top; });
   };
-  container.addEventListener('click', async e => {
+  page.addEventListener('click', async e => {
     const b = e.target.closest('button');
     if (!b) return;
     if (b.dataset.toggleKey) { const i = $(`[data-key="${b.dataset.toggleKey}"]`); i.type = i.type === 'password' ? 'text' : 'password'; b.textContent = i.type === 'password' ? '显示' : '隐藏'; }
@@ -138,6 +192,36 @@ export async function show(container) {
       out.className = 'small ' + (r.ok ? 'strong' : 'muted');
     }
   });
+
+  const reloadBtn = $('#reloadLocalDir');
+  if (reloadBtn) {
+    reloadBtn.onclick = async () => {
+      if (store.lastSaveError && !await confirmDialog({
+        title: '重新加载本地目录？',
+        message: '上次同步失败。重新加载会替换浏览器中尚未同步的修改，建议先导出备份。',
+        confirmText: '重新加载', danger: true,
+      })) return;
+      reloadBtn.disabled = true;
+      reloadBtn.textContent = '正在重新加载…';
+      const r = await store.reloadFromLocalDir();
+      if (!r.ok) {
+        reloadBtn.disabled = false;
+        reloadBtn.textContent = '立即从本地目录重新加载';
+        toast('从本地目录重新加载失败：' + (r.error && r.error.message ? r.error.message : '请检查 serve.py 是否运行'), { type: 'error' });
+        const el = $('#syncStatusText', container);
+        if (el) el.textContent = formatSyncStatus();
+        return;
+      }
+      if (r.empty) {
+        reloadBtn.disabled = false;
+        reloadBtn.textContent = '立即从本地目录重新加载';
+        toast('本地目录中尚无已保存的 state.json');
+        return;
+      }
+      toast(`已从本地目录重新加载：论文 ${store.state.papers.length} 篇，笔记 ${store.state.notes.length} 条，记录 ${store.state.events.length} 条`, { type: 'ok' });
+    };
+  }
+
   $('#exportJson').onclick = () => download(exportJSON(s), 'paper-reading-backup-' + new Date().toISOString().slice(0, 10) + '.json', 'application/json');
   $('#exportKnowledge').onclick = () => download(knowledgeMarkdown(s), 'knowledge.md', 'text/markdown');
   $('#importJson').onclick = () => $('#importFile').click();
@@ -161,8 +245,16 @@ export async function show(container) {
   const restoreDemo = $('#restoreDemo');
   if (restoreDemo) restoreDemo.onclick = () => { s.papers.push(newPaper(demoPaper())); s.settings.demoDismissed = false; store.save(); show(container); };
   $('#wipeAll').onclick = async () => {
-    if (!await confirmDialog({ title: '清空本机全部数据？', message: '会删除这个浏览器里保存的所有论文记录、笔记和设置。PDF 文件也会被移除。建议先导出备份。', confirmText: '全部清空', danger: true })) return;
-    try { localStorage.removeItem('paper-reading-v2'); } catch {}
+    const message = isDropbox
+      ? `会清除这台浏览器中的本地缓存与 API Key（不会删除项目 ${dirDisplay} 目录中已同步的数据；如需彻底清空同步数据请手动清理 ${dirDisplay} 目录）。`
+      : '会删除这个浏览器里保存的所有论文记录、笔记和设置。PDF 文件也会被移除。建议先导出备份。';
+    if (!await confirmDialog({ title: '清空本机全部数据？', message, confirmText: '全部清空', danger: true })) return;
+    await store.flush();
+    try {
+      localStorage.removeItem(KEY_V2);
+      localStorage.removeItem(KEY_KEYS_V2);
+      localStorage.removeItem(KEY_META_V2);
+    } catch {}
     try { indexedDB.deleteDatabase('paper-reading-files'); } catch {}
     location.hash = '#/home';
     location.reload();
