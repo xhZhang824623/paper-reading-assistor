@@ -138,6 +138,11 @@ before(async () => {
       res.end(pdfBytes);
       return;
     }
+    if (req.url === '/2501.00001.pdf') {
+      res.writeHead(200, { 'Content-Length': 10000, Connection: 'close' });
+      res.end('%PDF-1.5\npartial');
+      return;
+    }
     if (req.url === '/2402.00001.pdf') {
       const htmlBytes = Buffer.from('<html><body>CAPTCHA challenge</body></html>', 'utf8');
       res.writeHead(200, { 'Content-Type': 'text/html', 'Content-Length': String(htmlBytes.length) });
@@ -347,6 +352,10 @@ test('GET /api/arxiv/pdf validates arXiv IDs and verifies %PDF- header', async (
   const okLegacy = await fetch(`${server.baseUrl}/api/arxiv/pdf?id=${encodeURIComponent('cs-CV/0102034v1')}`);
   assert.equal(okLegacy.status, 200);
   assert.equal(Buffer.from(await okLegacy.arrayBuffer()).subarray(0, 5).toString('utf8'), '%PDF-');
+
+  const cut = await fetch(server.baseUrl + '/api/arxiv/pdf?id=2501.00001');
+  assert.equal(cut.status, 502);
+  assert.equal((await cut.json()).error, 'truncated_pdf');
 
   // Non-PDF upstream payload (e.g. HTML error/challenge page) is rejected with JSON error
   const nonPdf = await fetch(`${server.baseUrl}/api/arxiv/pdf?id=2402.00001`);

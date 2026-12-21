@@ -414,7 +414,13 @@ class Handler(SimpleHTTPRequestHandler):
         )
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
+                expected = resp.headers.get('Content-Length')
                 data = resp.read(MAX_ARXIV_BYTES + 1)
+                if len(data) <= MAX_ARXIV_BYTES and expected is not None and len(data) != int(expected):
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {
+                        'ok': False, 'error': 'truncated_pdf', 'message': 'PDF 下载不完整，请稍后重试',
+                    })
+                    return
         except urllib.error.HTTPError as exc:
             status = HTTPStatus.NOT_FOUND if exc.code == 404 else HTTPStatus.BAD_GATEWAY
             err_code = 'arxiv_not_found' if exc.code == 404 else 'arxiv_http_error'
@@ -462,6 +468,11 @@ class Handler(SimpleHTTPRequestHandler):
             })
             return
 
+        if data.startswith(b'%PDF-') and b'%%EOF' not in data[-2048:]:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {
+                'ok': False, 'error': 'truncated_pdf', 'message': 'PDF 缺少结束标记',
+            })
+            return
         if not data.startswith(b'%PDF-'):
             self._send_json(HTTPStatus.BAD_GATEWAY, {
                 'ok': False,

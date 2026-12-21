@@ -670,15 +670,23 @@ export function extractLocalPdfMeta({ info = {}, firstPageItems = [], fileName =
   const safeInfo = info && typeof info === 'object' ? info : {};
   const { lines, fullText, estimatedPageHeight } = groupFirstPageLines(firstPageItems, pageHeight);
 
-  // 1. Extract arXiv ID & DOI from full page 1 text (including rotated margin stamps), PDF info, or filename
-  const infoText = [safeInfo.Title, safeInfo.Subject, safeInfo.Keywords].join(' ');
+  // Ignore citations in running text. Trust explicit identity fields, margin
+  // stamps and complete filenames. Some legacy extractors omit coordinates.
   const stamp = /\barxiv\s*:\s*(\d{4}\.\d{4,5}(?:v\d+)?|[a-z.-]+\/\d{7}(?:v\d+)?)\b/i;
   const stem = String(fileName).replace(/^.*[\\/]/, '').replace(/\.pdf$/i, '');
-  const fileId = /^(?:arxiv[-_\s]*)?(\d{4}\.\d{4,5}(?:v\d+)?)(?:$|[-_\s])/i.exec(stem);
-  let arxivId = normalizeArxivId(fullText.match(stamp)?.[1] || infoText.match(stamp)?.[1] || fileId?.[1]);
+  const fileId = /^(?:arxiv[-_\s]*)?(\d{4}\.\d{4,5}(?:v\d+)?)$/i.exec(stem);
+  const infoText = [safeInfo.Title, safeInfo.Subject, safeInfo.Keywords].filter(s =>
+    /^(?:arxiv[:\s]|doi[:\s]|https?:\/\/doi\.org\/|10\.\d{4,9}\/)/i.test(String(s || '').trim())).join('\n');
+  const margin = firstPageItems.filter(item => {
+    const t = item.transform;
+    return /^arxiv\s*:/i.test(item.str?.trim()) && (!t || (Math.abs(t[1]) > Math.abs(t[0]) && Math.abs(t[4]) < 85));
+  }).map(item => item.str).join(' ');
+  let arxivId = normalizeArxivId(margin.match(stamp)?.[1] || infoText.match(stamp)?.[1] || fileId?.[1]);
 
   let doi = '';
-  const doiSearchSpace = [safeInfo.DOI, safeInfo.Custom?.DOI, infoText, fullText].join('\n');
+  const footers = firstPageItems.filter(item => item.transform?.[5] < 65 &&
+    /^(?:doi\s*:|https?:\/\/doi\.org\/)\s*\S+$/i.test(item.str?.trim())).map(item => item.str);
+  const doiSearchSpace = [safeInfo.DOI, safeInfo.Custom?.DOI, infoText, ...footers].join('\n');
   const doiMatches = doiSearchSpace.replace(/(10\.\d{4,9}\/)\s+/g, '$1').match(/(?:https?:\/\/(?:dx\.)?doi\.org\/|doi\s*[:/]\s*)?(10\.\d{4,9}\/[-._;()/:A-Za-z0-9<>]+)/gi) || [];
   for (const rawDoi of doiMatches) {
     const parsed = parseIdentifier(rawDoi);

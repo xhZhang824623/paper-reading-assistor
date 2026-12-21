@@ -67,7 +67,7 @@ export function paperSource(p) {
   return url ? html`<a href="${url}" target="_blank" rel="noopener noreferrer">${pdfUrl ? '打开原 PDF' : '来源'} ↗</a>` : '';
 }
 
-async function readLocalPdfMeta(bytes, fileName) {
+async function readLocalPdfMeta(bytes, fileName, validateDownload = false) {
   const data = { fileName };
   let task;
   try {
@@ -76,11 +76,17 @@ async function readLocalPdfMeta(bytes, fileName) {
     // PDF.js may transfer this buffer. The hash is already computed and the File stays intact.
     task = pdfjs.getDocument({ data: new Uint8Array(bytes) });
     const doc = await task.promise;
+    if (validateDownload) {
+      await doc.getPage(1);
+      await doc.getPage(doc.numPages);
+      return;
+    }
     data.info = (await doc.getMetadata().catch(() => null))?.info;
     const page = await doc.getPage(1);
     data.pageHeight = page.getViewport({ scale: 1 }).height;
     data.firstPageItems = (await page.getTextContent()).items;
-  } catch {
+  } catch (err) {
+    if (validateDownload) throw err;
     // Password-protected or malformed PDFs can still be stored with a filename fallback.
   } finally {
     if (task) await task.destroy().catch(() => {});
@@ -97,10 +103,17 @@ async function fetchArxivPdf(arxivId, signal) {
     const bytes = await res.arrayBuffer();
     if (bytes.byteLength > MAX_SIZE || !isPdfBuffer(bytes)) return null;
     const name = arxivId.replace(/\//g, '_') + '.pdf';
+    await readLocalPdfMeta(bytes.slice(0), name, true);
     return { file: new File([bytes], name, { type: 'application/pdf' }), hash: await sha256(bytes) };
   } catch {
     return null;
   }
+}
+
+function compatibleTitle(a, b, fileName = '') {
+  const norm = s => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const stem = norm(fileName.replace(/\.pdf$/i, ''));
+  return !a || !b || norm(a) === norm(b) || (norm(b) === stem && !!normalizeArxivId(fileName.replace(/\.pdf$/i, '')));
 }
 
 // Only update inferred fields if they haven't changed since the background request started.
@@ -151,6 +164,7 @@ async function enrichPaperSilently(paper, inferred) {
       }
     }
     if (!store.state.papers.includes(paper) || paper.arxivId !== arxivId || paper.doi !== doi) return;
+    if (!compatibleTitle(meta.title, paper.title, paper.fileName)) return;
     const patch = missingMeta(paper, meta, inferred);
     if (!Object.keys(patch).length || !updatePaper(paper, patch)) return;
     if (store.state.current.paperId === paper.id && typeof document !== 'undefined') {
@@ -174,7 +188,7 @@ async function saveImport(existing, meta, pdf, signal) {
   const patch = existing ? missingMeta(paper, meta) : {};
   if (pdf) {
     const { file, hash } = pdf;
-    if (paper.hasPdf || (paper.hash && hash !== paper.hash)) throw new Error('此记录已有其他版本，请导入原始 PDF 以保留标注位置');
+    if (paper.hash && hash !== paper.hash) throw new Error('此记录已有其他版本，请导入原始 PDF 以保留标注位置');
     signal?.throwIfAborted();
     await dbPut(paper.id, file, true);
     Object.assign(patch, { hasPdf: true, hash, fileName: file.name, size: file.size, readerView: 'pdf' });
@@ -182,7 +196,7 @@ async function saveImport(existing, meta, pdf, signal) {
   await store.commit(s => {
     const target = s.papers.find(p => p.id === paper.id);
     if (existing && !target) throw new Error('原论文已移除');
-    if (target?.hasPdf) throw new Error('已有 PDF，请重新加载');
+    if (target?.hasPdf && target.hash !== pdf?.hash) throw new Error('已有 PDF，请重新加载');
     if (!existing) s.papers.push({ ...paper, ...patch });
     else Object.assign(target, patch);
   }, signal);
@@ -198,17 +212,16 @@ export async function importFiles(fileList, { open = true } = {}) {
       const bytes = await file.arrayBuffer();
       const hash = await sha256(bytes);
       const exact = store.state.papers.find(p => p.hash === hash);
-      if (exact?.hasPdf) {
+      if (exact?.hasPdf && await dbGet(exact.id)) {
         toast(`「${exact.title}」已在库中，未重复导入`);
         imported.push(exact);
         continue;
       }
       const meta = await readLocalPdfMeta(bytes, file.name);
-      const existing = exact || findExistingPaperByMeta(store.state.papers, meta);
-      if (existing?.hasPdf) {
-        toast(`「${existing.title}」已有同编号的 PDF，已保留原文件`);
-        imported.push(existing);
-        continue;
+      let existing = exact || findExistingPaperByMeta(store.state.papers, meta);
+      if (existing && !exact && (existing.hasPdf || existing.hash || !compatibleTitle(existing.title, meta.title, file.name))) {
+        toast('编号相同但文件或标题不同，已保留原记录并单独导入');
+        existing = null;
       }
       const paper = await saveImport(existing, meta, { file, hash });
       imported.push(paper);
@@ -223,7 +236,7 @@ export async function importFiles(fileList, { open = true } = {}) {
   if (open && imported.length) {
     if ($('#modal[open] [data-import-result]')) closeModal();
     const hash = '#/read/' + imported[0].id;
-    if (location.hash === hash && $('#doc.text-mode') && imported[0].hasPdf) window.dispatchEvent(new Event('hashchange'));
+    if (location.hash === hash && ($('#doc.text-mode') || $('#reimport')) && imported[0].hasPdf) window.dispatchEvent(new Event('hashchange'));
     else location.hash = hash;
   }
   return imported;
@@ -284,7 +297,8 @@ export function importByIdentifierModal(onDone = null) {
     const arxiv = parsed.type === 'arxiv';
     const ids = arxiv ? { arxivId: parsed.id, doi: parsed.doi } : { doi: parsed.id };
     let existing = findExistingPaperByMeta(store.state.papers, ids);
-    if (existing && (existing.hasPdf || !arxiv)) return showResult(existing, true);
+    if (existing && (!arxiv || (existing.hasPdf && await dbGet(existing.id).catch(() => true)))) return showResult(existing, true);
+    if (!dlg.open || !form.isConnected) return;
     const ctrl = new AbortController();
     activeAbort = ctrl;
     submitBtn.disabled = input.disabled = true;
@@ -298,7 +312,7 @@ export function importByIdentifierModal(onDone = null) {
       existing ||= findExistingPaperByMeta(store.state.papers, meta);
       let pdf = null;
       const arxivId = normalizeArxivId(meta.arxivId || ids.arxivId);
-      if (arxivId && !existing?.hasPdf) {
+      if (arxivId && (!existing?.hasPdf || !await dbGet(existing.id))) {
         statusEl.textContent = `正在下载「${meta.title}」的 arXiv PDF…`;
         pdf = await fetchArxivPdf(arxivId, ctrl.signal);
       }
@@ -306,7 +320,7 @@ export function importByIdentifierModal(onDone = null) {
       const sameFile = pdf && store.state.papers.find(p => p.hash === pdf.hash);
       existing ||= sameFile || findExistingPaperByMeta(store.state.papers, meta);
       if (sameFile && existing !== sameFile) return showResult(sameFile, true);
-      if (existing?.hasPdf) pdf = null;
+      if (existing?.hasPdf && !pdf) throw new Error('PDF 文件缺失，下载失败，请重试或导入原文件');
       const paper = await saveImport(existing, meta, pdf, ctrl.signal);
       onDone?.(paper);
       if (pdf) {

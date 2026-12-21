@@ -291,3 +291,13 @@ test('Crossref work type takes priority over ambiguous journal names', () => {
   const conf = paperToBibtex({ ...paper, venue: 'Lecture Notes', workType: 'proceedings-article' });
   assert.match(conf, /^@inproceedings/);
 });
+
+test('citations and supplemental filenames are not paper identifiers', () => {
+  const r = extractLocalPdfMeta({fileName:'2301.12345_supplement.pdf', firstPageItems:[
+    line('Our Own Draft', 750, 24), line('Abstract', 620),
+    line('Unlike arXiv:1706.03762 we measure DOI:10.1234/CITED.', 580),
+  ]});
+  assert.equal(r.arxivId, '');
+  assert.equal(r.doi, '');
+  assert.equal(extractLocalPdfMeta({ fileName:'2301.12345_supplement.pdf' }).arxivId, '');
+});
