@@ -189,7 +189,7 @@ export function editKnowledgeModal(id, onSaved, defaults = {}) {
     }
     const r = store.save();
     closeModal();
-    if (r.ok) toast(k ? '已保存' : `已存为${KIND_LABELS[kind]}`, { type: 'ok' });
+    if (r.ok) r.durable.then(() => toast(k ? '已存本机' : `已存为${KIND_LABELS[kind]}`, { type: 'ok' })).catch(() => {});
     if (onSaved) onSaved();
   };
   form.elements.term.focus();

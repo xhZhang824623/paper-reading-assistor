@@ -133,10 +133,13 @@ function missingMeta(paper, meta, inferred = null) {
   return patch;
 }
 
-export function updatePaper(paper, patch) {
+export async function updatePaper(paper, patch) {
   const before = { ...paper };
   Object.assign(paper, patch);
-  if (store.save().ok) return true;
+  const result = store.save();
+  if (result.ok) {
+    try { await result.durable; return true; } catch { return false; }
+  }
   for (const key of Object.keys(patch)) {
     if (key in before) paper[key] = before[key];
     else delete paper[key];
@@ -166,7 +169,7 @@ async function enrichPaperSilently(paper, inferred) {
     if (!store.state.papers.includes(paper) || paper.arxivId !== arxivId || paper.doi !== doi) return;
     if (!compatibleTitle(meta.title, paper.title, paper.fileName)) return;
     const patch = missingMeta(paper, meta, inferred);
-    if (!Object.keys(patch).length || !updatePaper(paper, patch)) return;
+    if (!Object.keys(patch).length || !await updatePaper(paper, patch)) return;
     if (store.state.current.paperId === paper.id && typeof document !== 'undefined') {
       const node = $('#rTitle')?.firstChild;
       if (node?.nodeType === 3) node.nodeValue = paper.title;

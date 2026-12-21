@@ -1,5 +1,6 @@
 // Persistence, Dropbox local-directory sync (`serve.py` -> `data/`), IndexedDB fallback,
 // and local-only API key isolation (`localStorage['paper-reading-keys-v2']`).
+import { sha256Hex } from '../domain/sha256.js';
 import { reconcile, prepareMigration, applySnapshot } from './reconcile.js';
 import { emptyState, normalize, newPaper, uid } from './schema.js';
 import { migrate, isV1State } from './migrate.js';
@@ -63,7 +64,10 @@ export function readLocalApiKeys() {
 
 export function writeLocalApiKeys(state) {
   const ls = getLocalStorage();
-  if (!ls) return;
+  if (!ls) {
+    if (Object.values(state.settings.ai.providers).some(p => p.apiKey)) throw new Error('浏览器无法保存本机密钥');
+    return;
+  }
   const keys = Object.fromEntries(Object.entries(state.settings.ai.providers).map(
     ([id, cfg]) => [id, { apiKey: String(cfg.apiKey || '') }],
   ));
@@ -103,7 +107,7 @@ export function hasMeaningfulUserData(state) {
     }
   }
   const st = state.settings;
-  if (st && (st.demoDismissed || st.research || st.name)) return true;
+  if (st && (st.demoDismissed || st.research || st.name || st.pdfNight || (st.theme && st.theme !== 'light'))) return true;
   return false;
 }
 
@@ -227,7 +231,7 @@ async function probeDropboxServer(timeoutMs = STATUS_TIMEOUT_MS) {
 }
 
 async function readRemoteState() {
-  const res = await fetch(`${apiBase}/api/storage/state`, { cache: 'no-store' });
+  const res = await fetch(`${apiBase}/api/storage/state`, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
   if (!res.ok) throw new Error(`无法读取 state.json（HTTP ${res.status}）`);
   const raw = await res.json();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('state.json 格式错误');
@@ -243,8 +247,8 @@ async function putRemoteStateImmediate(jsonPayload, etag) {
   if (etag === null) headers['If-None-Match'] = '*';
   else if (etag) headers['If-Match'] = etag;
   const res = await fetch(`${apiBase}/api/storage/state`, {
-    method: 'PUT', headers, body: jsonPayload,
-    keepalive: globalThis.document?.visibilityState === 'hidden' && new Blob([jsonPayload]).size < 64000,
+    method: 'PUT', headers, body: jsonPayload, signal: AbortSignal.timeout(20000),
+    keepalive: new Blob([jsonPayload]).size < 64000,
   });
   if (!res.ok) {
     const body = await res.json().catch(() => null);
@@ -311,7 +315,7 @@ export const store = {
   },
 
   _saveTimer: null,
-  _pendingRemoteJson: null,
+  _pending: null,
   _inFlightPromise: null,
   _idbWritePromise: null,
 
@@ -343,6 +347,7 @@ export const store = {
     clearTimeout(this._saveTimer);
     clearTimeout(this._retryTimer);
     this._writer = uid();
+    this._initializing = true;
     this._pending = null;
     this._retryDelay = 1500;
     this._linked = false;
@@ -376,6 +381,15 @@ export const store = {
       if (status) {
         await this._connect();
       } else {
+        // Resume an unlinked static library as one migration across reloads.
+        if (!this._linked) {
+          const prev = (await pendingEntries()).findLast(e => e.legacy && e.staticFiles &&
+            JSON.stringify(e.state) === serializeState(this.state));
+          if (prev) {
+            this._writer = prev.writer;
+            this._revision = prev.seq;
+          }
+        }
         await this._cache(stripApiKeys(this.state));
         this._synced();
         this._retry();
@@ -383,7 +397,7 @@ export const store = {
     } catch (err) {
       this._failed(err);
       this._retry();
-    }
+    } finally { this._initializing = false; }
     return this.state;
   },
 
@@ -439,22 +453,20 @@ export const store = {
   async _connect() {
     await this._idbWritePromise;
     let remote = await readRemoteState();
-    let revision = this._revision;
+    const revision = this._revision;
     const entries = await pendingEntries();
     const snapshot = stripApiKeys(this.state);
     if (!entries.length && !this._linked && hasMeaningfulUserData(snapshot)) {
       // Stage the original before a directory snapshot can replace either
       // cache. The migration id survives a lost response or a second startup.
-      const entry = this._entry(snapshot);
-      revision = entry.seq;
-      entry.legacy = true;
-      entry.staticFiles = true;
+      const fingerprint = sha256Hex(new TextEncoder().encode(JSON.stringify(snapshot)));
+      const entry = { writer: 'legacy-' + fingerprint, seq: 1, at: Date.now(),
+        legacy: true, staticFiles: true, state: snapshot, base: emptyState() };
       await this._cache(snapshot, entry);
       entries.push(entry);
     }
     for (const entry of entries) {
       remote = await publish(entry, remote);
-      await acknowledge(entry);
       if (entry.legacy || entry.staticFiles) this.loadInfo.migratedToDropbox = true;
     }
     if (this._revision !== revision) return this._connect();
@@ -471,6 +483,7 @@ export const store = {
     this._base = stripApiKeys(this.state);
     this._rememberKeys();
     await this._cache(this._base);
+    for (const entry of entries) await acknowledge(entry);
     this._synced();
   },
 
@@ -561,6 +574,7 @@ export const store = {
     await this._idbWritePromise;
     if (this.storageMode !== 'dropbox-local' || !this._remoteReady || this._transaction) return;
     if (this._inFlightPromise) return this._inFlightPromise;
+    if (!this._pending) return;
     this._inFlightPromise = this._drain().catch(err => {
       this._failed(err);
       this._retry();
@@ -574,7 +588,6 @@ export const store = {
       const remote = await publish(entry, {state: this._base, etag: this._etag});
       this._etag = remote.etag;
       this._base = remote.state;
-      await acknowledge(entry);
       if (this._pending !== entry) {
         // Edits made while PUT was in flight are relative to the last
         // snapshot sent, not the (possibly older) directory baseline.
@@ -587,6 +600,7 @@ export const store = {
       this._rememberKeys();
       this._pending = null;
       await this._cache(this._base);
+      await acknowledge(entry);
       if (this._base.syncConflicts?.length > hadConflicts) this.notify('conflict');
     }
     if (this.syncStatus === 'syncing' || this.lastSaveError) this._synced();
@@ -600,7 +614,7 @@ export const store = {
   },
 
   async resume() {
-    if (this._transaction || this._connecting || this._inFlightPromise || !this.state) return;
+    if (this._initializing || this._transaction || this._connecting || this._inFlightPromise || !this.state || !this._writer) return;
     if (this._remoteReady) {
       if (this._pending) return this.flush();
       if (!document.querySelector('dialog[open], input:focus, textarea:focus')) await this.reloadFromLocalDir(true);

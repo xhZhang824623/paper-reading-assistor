@@ -79,7 +79,7 @@ export function editPaperModal(paperId, onSaved) {
       complete.disabled = false;
     }
   };
-  form.onsubmit = e => {
+  form.onsubmit = async e => {
     e.preventDefault();
     const data = values();
     // Keep background updates to fields the user hasn't edited.
@@ -98,7 +98,7 @@ export function editPaperModal(paperId, onSaved) {
     }
     const url = safeURL(data.url);
     if (data.url && !url) { status.textContent = '来源链接需要是 http 或 https。'; f.url.focus(); return; }
-    const saved = updatePaper(p, {
+    const saved = await updatePaper(p, {
       ...data, title: data.title || p.title, doi, arxivId, url,
       primaryCategory: arxivId && arxivId === fetched?.arxivId ? fetched.primaryCategory : arxivId === p.arxivId ? p.primaryCategory : '',
       workType: doi && doi === fetched?.doi ? fetched.workType : doi === p.doi ? p.workType : '',
@@ -111,7 +111,7 @@ export function editPaperModal(paperId, onSaved) {
       return;
     }
     closeModal();
-    toast('已保存论文信息', { type: 'ok' });
+    toast('论文信息已存本机', { type: 'ok' });
     onSaved?.(p);
   };
 }

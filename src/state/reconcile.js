@@ -64,6 +64,11 @@ export function reconcile(base, local, remote) {
     const rows = [];
     for (const id of new Set([...theirs.keys(), ...mine.keys()])) {
       const a = before.get(id), b = mine.get(id), c = theirs.get(id);
+      if (key === 'papers' && a && !c && b) {
+        // A stale tab's last-opened time must not undo a confirmed deletion.
+        if (!same(a, b)) conflicts.push({ path: 'papers.' + id, local: b, deleted: true });
+        continue;
+      }
       let duplicate;
       if (key === 'notes' && b && c && b.text !== c.text && a?.text !== b.text && a?.text !== c.text) {
         duplicate = { ...c, id: uid() };
@@ -97,5 +102,10 @@ export function applySnapshot(state, next) {
     const old = byId(state[key]);
     next[key] = next[key].map(row => old.has(row.id) ? Object.assign(old.get(row.id), row) : row);
   }
+  for (const [id, review] of Object.entries(next.reviews)) {
+    const open = state.reviews[id];
+    if (open) next.reviews[id] = Object.assign(open, review);
+  }
+  next.settings.ai = Object.assign(state.settings.ai, next.settings.ai);
   Object.assign(state, next);
 }

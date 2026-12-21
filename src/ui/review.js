@@ -77,7 +77,10 @@ export function show(container, { id }) {
     r.human.gaps = $('#hGaps').value;
     r.draftAt = new Date().toISOString();
     const res = store.save();
-    $('#autosaveHint').textContent = res.ok ? '草稿自动保存于 ' + fmtDateTime(r.draftAt) : '保存失败，请导出备份';
+    const hint = $('#autosaveHint');
+    if (!res.ok) hint.textContent = '保存失败，请导出备份';
+    else res.durable.then(() => { hint.textContent = '草稿已存本机 ' + fmtDateTime(r.draftAt); })
+      .catch(() => { hint.textContent = '保存失败，请导出备份'; });
   }, 700);
   ['#hSummary', '#hTakeaways', '#hGaps'].forEach(sel => { $(sel).oninput = () => { $('#autosaveHint').textContent = '正在保存…'; autosave(); }; });
 
@@ -87,7 +90,7 @@ export function show(container, { id }) {
     p.status = 'reviewed';
     s.events.push(newEvent({ paperId: p.id, action: 'review_saved', scope: 'paper', response: '标记为已复盘' }));
     const res = store.save();
-    if (res.ok) toast('已标记为已复盘', { type: 'ok' });
+    if (res.ok) res.durable.then(() => toast('已标记为已复盘', { type: 'ok' })).catch(() => {});
     show(container, { id });
   };
   $('#exportMd').onclick = () => { autosave.flush(); download(reviewMarkdown(s, id), fileSafe(p.title) + '.md', 'text/markdown'); };

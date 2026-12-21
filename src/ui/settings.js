@@ -136,6 +136,8 @@ export async function show(container) {
 
   unsub = store.subscribe(type => {
     if (type === 'save' || type === 'sync' || type === 'save-failed') {
+      const conflicts = $('#exportConflicts', container);
+      if (conflicts) conflicts.hidden = !s.syncConflicts?.length;
       const el = $('#syncStatusText', container);
       if (el) el.textContent = formatSyncStatus();
     }
@@ -238,6 +240,7 @@ export async function show(container) {
       const parsed = JSON.parse(await file.text());
       const { state, added } = mergeImport(s, parsed);
       const r = store.replace(state);
+      if (r.ok) await r.durable;
       if (r.ok) toast(`已恢复：论文 ${added.papers}，笔记 ${added.notes}，记录 ${added.events}，知识 ${added.knowledge}`, { type: 'ok', sticky: true });
       show(container);
     } catch (err) { toast('恢复失败：' + (err.message || '文件无法读取'), { type: 'error' }); }
