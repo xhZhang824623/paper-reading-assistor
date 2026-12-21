@@ -130,18 +130,29 @@ export async function deletePaperFlow(paperId) {
     confirmText: '删除', danger: true,
   });
   if (!ok) return false;
-  const s = store.state;
-  s.papers = s.papers.filter(x => x.id !== paperId);
-  s.notes = s.notes.filter(x => x.paperId !== paperId);
-  s.events = s.events.filter(x => x.paperId !== paperId);
-  s.knowledge = s.knowledge.filter(x => x.paperId !== paperId);
-  s.sessions = s.sessions.filter(x => x.paperId !== paperId);
-  delete s.reviews[paperId];
-  if (s.current.paperId === paperId) s.current.paperId = null;
-  if (p.demo) s.settings.demoDismissed = true;
-  const r = store.save();
-  dbDeletePaperFiles(paperId);
-  if (r.ok) toast('已删除', { type: 'ok' });
+  const thumbs = store.state.events.filter(e => e.paperId === paperId && e.hasImage).map(e => e.id);
+  let etag;
+  try {
+    etag = await store.commit(s => {
+      s.papers = s.papers.filter(x => x.id !== paperId);
+      for (const name of ['notes','events','knowledge','sessions']) {
+        s[name] = s[name].filter(x => x.paperId !== paperId);
+      }
+      delete s.reviews[paperId];
+      if (s.current.paperId === paperId) s.current.paperId = null;
+      if (p.demo) s.settings.demoDismissed = true;
+    });
+  } catch (error) {
+    toast('删除未确认，已保留文件。请重新加载后核对。' + error.message, {type:'error'});
+    return false;
+  }
+  try {
+    if (store.state.papers.some(x => x.id === paperId)) throw new Error('仍有引用');
+    await dbDeletePaperFiles(paperId, etag, thumbs);
+    toast('已删除', { type: 'ok' });
+  } catch {
+    toast('记录已删除，文件清理未完成。请检查本地目录。', {type:'error'});
+  }
   return true;
 }
 

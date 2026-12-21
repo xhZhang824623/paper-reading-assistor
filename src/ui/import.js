@@ -1,6 +1,6 @@
 // Network and file access live here. Metadata parsing is shared with the editor and tests.
 import { store } from '../state/store.js';
-import { dbPut, dbDelete } from '../state/db.js';
+import { dbPut, dbGet } from '../state/db.js';
 import { newPaper } from '../state/schema.js';
 import { $, html, render, modal, closeModal, toast } from './dom.js';
 import {
@@ -163,7 +163,8 @@ async function enrichPaperSilently(paper, inferred) {
   }
 }
 
-// File writes precede state changes. Roll both back if the record can't be persisted.
+// Create-only uploads may outlive a cancellation or an ambiguous response.
+// Never remove a shared object on an unconfirmed state write.
 async function saveImport(existing, meta, pdf, signal) {
   const { title, authors, year, venue, doi, arxivId, url, abstract, category, primaryCategory, workType } = meta;
   const paper = existing || newPaper({
@@ -174,20 +175,18 @@ async function saveImport(existing, meta, pdf, signal) {
   if (pdf) {
     const { file, hash } = pdf;
     if (paper.hasPdf || (paper.hash && hash !== paper.hash)) throw new Error('此记录已有其他版本，请导入原始 PDF 以保留标注位置');
-    await dbPut(paper.id, file);
+    signal?.throwIfAborted();
+    await dbPut(paper.id, file, true);
     Object.assign(patch, { hasPdf: true, hash, fileName: file.name, size: file.size, readerView: 'pdf' });
   }
-  try {
-    signal?.throwIfAborted();
-    if (existing && !store.state.papers.includes(existing)) throw new Error('原论文已移除');
-    if (!existing) store.state.papers.push(paper);
-    if (!updatePaper(paper, patch)) throw new Error('记录保存失败，请检查浏览器存储空间');
-    return paper;
-  } catch (err) {
-    if (!existing) store.state.papers = store.state.papers.filter(p => p !== paper);
-    if (pdf) await dbDelete(paper.id).catch(() => {});
-    throw err;
-  }
+  await store.commit(s => {
+    const target = s.papers.find(p => p.id === paper.id);
+    if (existing && !target) throw new Error('原论文已移除');
+    if (target?.hasPdf) throw new Error('已有 PDF，请重新加载');
+    if (!existing) s.papers.push({ ...paper, ...patch });
+    else Object.assign(target, patch);
+  }, signal);
+  return store.state.papers.find(p => p.id === paper.id);
 }
 
 export async function importFiles(fileList, { open = true } = {}) {

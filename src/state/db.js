@@ -110,10 +110,10 @@ async function remotePut(bucket, id, value, createOnly = false) {
   if (!res.ok) throw new Error(`本地目录文件写入失败（HTTP ${res.status}）`);
 }
 
-async function putFile(bucket, id, value) {
+async function putFile(bucket, id, value, createOnly = false) {
   if (storageMode !== 'dropbox-local') return idbPut(bucket, id, value);
   // A failed upload must reach the import flow so it can roll back the paper.
-  await remotePut(bucket, id, value);
+  await remotePut(bucket, id, value, createOnly);
   if (hasIndexedDB()) await idbPut(bucket, id, value).catch(() => {});
   return id;
 }
@@ -134,14 +134,14 @@ async function getFile(bucket, id) {
   }
 }
 
-async function deleteFile(bucket, id) {
+async function deleteFile(bucket, id, etag, clearTranslation = false) {
   if (storageMode !== 'dropbox-local') return idbDelete(bucket, id);
-  const res = await fetch(fileUrl(bucket, id), { method: 'DELETE' });
+  const res = await fetch(fileUrl(bucket, id), { method: 'DELETE', headers: etag ? { 'If-Match': etag, ...(clearTranslation ? { 'X-Clear-Translation': '1' } : {}) } : {} });
   if (!res.ok) throw new Error(`本地目录文件删除失败（HTTP ${res.status}）`);
   if (hasIndexedDB()) await idbDelete(bucket, id).catch(() => {});
 }
 
-export const dbPut = (id, blob) => putFile(STORE, id, blob);
+export const dbPut = (id, blob, createOnly = false) => putFile(STORE, id, blob, createOnly);
 export const dbGet = id => getFile(STORE, id);
 export const dbDelete = id => deleteFile(STORE, id);
 export const dbKeys = () => hasIndexedDB() ? idbKeys(STORE) : Promise.resolve([]);
@@ -159,12 +159,18 @@ export const dbDeleteText = id => deleteFile(TEXTS, id);
 // Paragraph translations ({ map: { [textKey]: zh }, meta }) keyed by paper id.
 export const dbPutTranslation = (id, obj) => putFile(TRANSLATIONS, id, obj);
 export const dbGetTranslation = id => getFile(TRANSLATIONS, id);
-export const dbDeleteTranslation = id => deleteFile(TRANSLATIONS, id);
+export const dbDeleteTranslation = (id, etag) => deleteFile(TRANSLATIONS, id, etag, true);
 
 // Everything stored for one paper.
-export async function dbDeletePaperFiles(id) {
-  for (const fn of [dbDelete, dbDeleteText, dbDeleteTranslation]) await fn(id).catch(() => {});
+export async function dbDeletePaperFiles(id, etag, thumbs = []) {
+  for (const bucket of [STORE, TEXTS, TRANSLATIONS]) await deleteFile(bucket, id, etag);
+  for (const thumb of thumbs) await deleteFile(THUMBS, thumb, etag);
 }
+
+// Keep the last uncertain transaction outside the active state. This copy is
+// exportable and never replayed as a deletion after an ambiguous response.
+export const dbRecovery = () => hasIndexedDB() ? idbGet(APP_STATE, 'recovery') : null;
+export const dbSaveRecovery = data => idbPut(APP_STATE, 'recovery', data);
 
 // Full application state persistence in IndexedDB (v4 `app_state` store).
 // Shallow-copy only the branches that carry credentials. Enforce the same

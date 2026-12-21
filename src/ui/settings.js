@@ -4,6 +4,7 @@ import { PROVIDERS, EFFORTS, aiReady, testConnection, providerConfig } from '../
 import { AI_PROVIDERS, newPaper } from '../state/schema.js';
 import { exportJSON, mergeImport, knowledgeMarkdown } from '../domain/export.js';
 import { demoPaper } from '../data/demo-paper.js';
+import { dbRecovery } from '../state/db.js';
 import { applySettings } from '../main.js';
 
 let unsub = null;
@@ -110,6 +111,7 @@ export async function show(container) {
         </dl>
         <div class="row" style="margin-top:12px;flex-wrap:wrap">
           ${isDropbox ? html`<button class="btn btn-primary" type="button" id="reloadLocalDir">立即从本地目录重新加载</button>` : ''}
+          <button class="btn" id="exportRecovery">导出上次未确认的操作</button>
           <button class="btn" id="exportConflicts" ${s.syncConflicts?.length ? '' : 'hidden'}>导出冲突记录</button>
           <button class="btn" id="exportJson">导出全部记录（JSON）</button>
           <button class="btn" id="importJson">从备份恢复…</button>
@@ -220,6 +222,11 @@ export async function show(container) {
     };
   }
 
+  $('#exportRecovery').onclick = async () => {
+    const recovery = await dbRecovery();
+    if (recovery) download(JSON.stringify(recovery, null, 2), 'recovery.json', 'application/json');
+    else toast('暂无未确认操作副本');
+  };
   $('#exportConflicts').onclick = () => download(JSON.stringify(s.syncConflicts, null, 2), 'conflicts.json', 'application/json');
   $('#exportJson').onclick = () => download(exportJSON(s), 'paper-reading-backup-' + new Date().toISOString().slice(0, 10) + '.json', 'application/json');
   $('#exportKnowledge').onclick = () => download(knowledgeMarkdown(s), 'knowledge.md', 'text/markdown');

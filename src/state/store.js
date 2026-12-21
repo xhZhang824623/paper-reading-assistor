@@ -11,7 +11,7 @@ import {
   stateWithoutKeys,
   dbGetAppStateWithMeta,
   dbPutAppState,
-  dbMigrateLocalFilesToServer, dbPending, dbAcknowledge,
+  dbMigrateLocalFilesToServer, dbPending, dbAcknowledge, dbSaveRecovery,
 } from './db.js';
 
 export const KEY_V2 = 'paper-reading-v2';
@@ -506,6 +506,53 @@ export const store = {
       }
       return { ok: true, durable };
     } catch (err) { return this._failed(err); }
+  },
+
+  // Stage membership changes away from live objects. No background retry of
+  // deletes: a stale precondition must be shown to the user for a fresh decision.
+  async commit(change, signal) {
+    await this.flush();
+    if (this._transaction || this._connecting) throw new Error('另一项保存尚未完成，请稍后重试');
+    const remote = this.storageMode === 'dropbox-local';
+    if (remote && (!this._remoteReady || this._pending)) throw new Error('请先完成同步');
+    const before = stripApiKeys(this.state);
+    const draft = structuredClone(before);
+    change(draft);
+    signal?.throwIfAborted();
+    this._transaction = true;
+    const revision = ++this._revision;
+    try {
+      if (remote) {
+        try {
+          this._etag = await putRemoteStateImmediate(serializeState(draft), this._etag);
+          if (!this._etag) throw new Error('缺少目录写入确认');
+        } catch (error) {
+          if (hasIndexedDB()) await dbSaveRecovery({before, draft, at: Date.now()});
+          this._failed(error);
+          throw error;
+        }
+        this._base = draft;
+      } else {
+        const entry = this._entry(draft);
+        await this._cache(draft, entry);
+        if (this._revision === entry.seq) this._pending = entry;
+      }
+      const next = this._revision > revision + (remote ? 0 : 1)
+        ? reconcile(before, stripApiKeys(this.state), draft) : structuredClone(draft);
+      applySnapshot(this.state, mergeLocalApiKeys(next));
+      if (remote && this._pending) {
+        this._pending = this._entry(stripApiKeys(this.state));
+        await this._cache(this._pending.state, this._pending);
+      } else {
+        if (remote) await this._cache(draft);
+        this._synced();
+      }
+      this.notify('save');
+      return this._etag;
+    } finally {
+      this._transaction = false;
+      if (remote && this._pending) this.flush();
+    }
   },
 
   async flush() {

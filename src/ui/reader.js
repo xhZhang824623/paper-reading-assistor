@@ -475,6 +475,19 @@ async function onTransBtn() {
   updateTransBar();
 }
 
+async function clearTranslation(paper) {
+  try {
+    const etag = await store.commit(s => { s.papers.find(x => x.id === paper.id).showTranslation = false; });
+    await dbDeleteTranslation(paper.id, etag);
+    if (R?.paper !== paper) return false;
+    R.tr.map = {}; R.tr.meta = null;
+    return true;
+  } catch (err) {
+    toast('译文删除未确认，请重新加载后核对。' + err.message, {type:'error'});
+    return false;
+  }
+}
+
 async function onTransMenu() {
   const paper = R.paper;
   const choice = await choiceDialog({ title: '译文', message: R.tr.meta ? `已有译文：${R.tr.meta.model || ''} · ${fmtDateTime(R.tr.meta.at)}。鼠标放在译文段落上会标出对应的原文。` : '', choices: [
@@ -485,10 +498,8 @@ async function onTransMenu() {
   if (!choice) return;
   if (choice === 'continue') return translateAll();
   if (choice === 'redo' && !await confirmDialog({ title: '重新翻译全文？', message: '已有的译文会被丢弃，重新调用模型翻译。', confirmText: '重新翻译', danger: true })) return;
-  R.tr.map = {}; R.tr.meta = null;
-  try { await dbDeleteTranslation(paper.id); } catch (err) { console.error(err); }
+  if (!await clearTranslation(paper)) return;
   if (choice === 'redo') return translateAll();
-  paper.showTranslation = false; store.save();
   if (R.view === 'pdf' && R.pdf) R.pdf.showSide(false); else renderText();
   updateTransBar();
   toast('已删除译文');
@@ -504,8 +515,7 @@ async function onTextBarClick(b) {
   else if (act === 'stop') { if (R.tr.running) R.tr.running.abort(); }
   else if (act === 'redo') {
     if (!await confirmDialog({ title: '重新翻译全文？', message: '已有的译文会被丢弃，重新调用模型翻译。', confirmText: '重新翻译', danger: true })) return;
-    R.tr.map = {}; R.tr.meta = null;
-    try { await dbDeleteTranslation(paper.id); } catch (err) { console.error(err); }
+    if (!await clearTranslation(paper)) return;
     translateAll();
   }
 }
