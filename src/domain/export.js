@@ -66,21 +66,53 @@ export function exportJSON(state) {
   return JSON.stringify({ ...copy, exportedAt: new Date().toISOString(), pdfFilesIncluded: false }, null, 2);
 }
 
+const tables = ['papers', 'sessions', 'events', 'notes', 'knowledge'];
+
+// Retain IDs only while the settings view is open. A backup should not
+// silently undo a deletion made since this tab saw or exported a record.
+export function rememberRecords(state, seen = {}) {
+  for (const key of tables) {
+    seen[key] ||= new Set();
+    for (const row of state[key]) seen[key].add(row.id);
+  }
+  seen.reviews ||= new Set();
+  for (const id of Object.keys(state.reviews)) seen.reviews.add(id);
+  return seen;
+}
+
 // Merge a backup into the current state. Existing records win; new ids are added.
-export function mergeImport(state, importedRaw) {
+export function mergeImport(state, importedRaw, seen = null) {
   const imported = migrate(importedRaw);
   if (!imported) throw new Error('备份文件格式无法识别。');
   const added = { papers: 0, sessions: 0, events: 0, notes: 0, knowledge: 0, reviews: 0 };
   const next = { ...state };
-  for (const key of ['papers', 'sessions', 'events', 'notes', 'knowledge']) {
+  const removed = () => { throw Error('其他页面已移除记录。请重新加载，核对后再决定是否恢复'); };
+  if (seen) {
+    const known = new Map(state.papers.map(p => [p.id, p]));
+    const ids = new Set();
+    for (const paper of imported.papers) {
+      const existing = known.get(paper.id);
+      if (ids.has(paper.id)) throw Error('备份中论文编号重复，请核对原件');
+      ids.add(paper.id);
+      if (existing && paper.hash && existing.hash !== paper.hash) {
+        throw Error('同一编号的 PDF 摘要不一致，未合并。请核对备份及原件');
+      }
+    }
+  }
+  for (const key of tables) {
     const have = new Set(state[key].map(x => x.id));
     const fresh = imported[key].filter(x => !have.has(x.id));
+    if (seen && fresh.some(row => seen[key].has(row.id))) removed();
     next[key] = [...state[key], ...fresh];
     added[key] = fresh.length;
   }
   next.reviews = { ...state.reviews };
   for (const [id, r] of Object.entries(imported.reviews)) {
-    if (!next.reviews[id]) { next.reviews[id] = r; added.reviews++; }
+    if (!next.reviews[id]) {
+      if (seen?.reviews.has(id)) removed();
+      next.reviews[id] = r;
+      added.reviews++;
+    }
   }
   // Papers that arrived without a PDF in this browser.
   const paperIds = new Set(state.papers.map(p => p.id));

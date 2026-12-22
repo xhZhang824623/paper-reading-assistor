@@ -189,7 +189,11 @@ export async function importFiles(fileList, { open = true } = {}) {
       const bytes = await file.arrayBuffer();
       const hash = await sha256(bytes);
       const exact = store.state.papers.find(p => p.hash === hash);
-      if (exact?.hasPdf && await dbGet(exact.id)) {
+      const stored = exact?.hasPdf && await dbGet(exact.id);
+      if (stored) {
+        if (store.staticLibrary && (stored.size !== file.size || await sha256(await stored.arrayBuffer()) !== hash)) {
+          throw Error('已有 PDF 内容与记录不符，未覆盖。请核对原件');
+        }
         toast(`「${exact.title}」已在库中，未重复导入`);
         imported.push(exact);
         continue;

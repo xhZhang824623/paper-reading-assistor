@@ -329,6 +329,30 @@ export async function dbMigrateLocalFilesToServer(state, files = {}, migration =
   return { migrated, conflicts };
 }
 
+// Only a collision at an existing PDF key needs an asynchronous byte check.
+// Keep this exact transaction active until the Blob is read. A separate
+// read-only transaction could race a deletion or replacement at the same ID.
+function verifyExistingPdf(store, blob, files, owner, finish, fail) {
+  const mismatch = Error('已有文件与论文记录或所选 PDF 不一致，未覆盖。请核对原件');
+  if (!owner || !owner.hash || owner.hash !== files.hash || blob?.size !== files.create.size ||
+      (owner.size && owner.size !== blob.size)) return fail(mismatch);
+  const deadline = Date.now() + 30000;
+  let bytes, failed = false;
+  blob.arrayBuffer().then(buffer => { bytes = new Uint8Array(buffer); }, () => { failed = true; });
+  const check = () => {
+    try {
+      if (failed || Date.now() >= deadline) throw Error('已有 PDF 读取失败，未覆盖。请稍后重试');
+      if (!bytes) {
+        store.getKey(APP_STATE_KEY).onsuccess = check;
+        return;
+      }
+      if (sha256Hex(bytes) !== files.hash) throw mismatch;
+      finish();
+    } catch (error) { fail(error); }
+  };
+  check();
+}
+
 // Serialize concurrent static tabs with the IndexedDB transaction itself.
 // Advancing the old-page cursor without its rows would lose them on a crash.
 export async function dbUpdateStatic(update, entry, staged = [], files = null) {
@@ -337,8 +361,21 @@ export async function dbUpdateStatic(update, entry, staged = [], files = null) {
     const read = s.get(APP_STATE_KEY);
     const meta = s.get(APP_STATE_META_KEY);
     const persisted = staged.map(e => s.get('pending:' + e.writer));
+    const pdf = files && s.transaction.objectStore(STORE);
+    const existing = files?.create && pdf.get(files.id);
+    const keys = files?.checkLinks && pdf.getAllKeys();
     const cursor = s.get('legacy-v3');
     let next;
+    const fail = err => {
+      failure = err;
+      try { s.transaction.abort(); } catch { /* already aborted */ }
+    };
+    const finish = () => {
+      s.put(stateWithoutKeys(next.state), APP_STATE_KEY);
+      s.put({savedAt: Date.now(), linked:false}, APP_STATE_META_KEY);
+      if (next.cursor) s.put(next.cursor, 'legacy-v3');
+      if (entry) s.put(entry, 'pending:' + entry.writer);
+    };
     cursor.onsuccess = () => {
       try {
         if (meta.result?.linked) throw new Error('已连接本地目录，请重新加载');
@@ -346,29 +383,34 @@ export async function dbUpdateStatic(update, entry, staged = [], files = null) {
         staged.forEach((e,i) => {
           const known = persisted[i].result;
           if (known && known.seq >= e.seq) return;
-          retry.push({ base: known?.state || e.base, state: e.state });
+          retry.push({ base: known?.state || e.base, state: e.state, form: e.form });
           s.put(e, 'pending:' + e.writer);
         });
         next = update(read.result, cursor.result, retry);
         // A single transaction serializes ownership, the file and its graph.
-        // add() also protects a pre-existing blob with missing metadata.
+        // JSON can never confer ownership of a file. An absent key also
+        // invalidates a stale flag, without losing the expected hash.
+        if (keys) {
+          const present = new Set(keys.result);
+          for (const paper of next.state.papers) {
+            if (paper.hasPdf && !present.has(paper.id)) paper.hasPdf = false;
+          }
+        }
         if (files?.create) {
           const paper = next.state.papers.find(p => p.id === files.id);
           if (!paper?.hasPdf || paper.hash !== files.hash) throw Error('PDF 关联已改变');
-          s.transaction.objectStore(STORE).add(files.create, files.id);
+          if (existing.result !== undefined) {
+            const owner = read.result.papers.find(p => p.id === files.id);
+            return verifyExistingPdf(s, existing.result, files, owner, finish, fail);
+          }
+          pdf.add(files.create, files.id);
         } else if (files?.remove) {
           if (next.state.papers.some(p => p.id === files.id)) throw Error('论文仍在使用');
           for (const name of [STORE, TEXTS, TRANSLATIONS]) s.transaction.objectStore(name).delete(files.id);
           for (const id of files.thumbs) s.transaction.objectStore(THUMBS).delete(id);
         }
-        s.put(stateWithoutKeys(next.state), APP_STATE_KEY);
-        s.put({savedAt: Date.now(), linked:false}, APP_STATE_META_KEY);
-        if (next.cursor) s.put(next.cursor, 'legacy-v3');
-        if (entry) s.put(entry, 'pending:' + entry.writer);
-      } catch (err) {
-        failure = err;
-        try { s.transaction.abort(); } catch { /* already aborted */ }
-      }
+        finish();
+      } catch (err) { fail(err); }
     };
     return () => next.state;
   }, files ? [APP_STATE, ...FILE_BUCKETS] : APP_STATE).catch(err => {

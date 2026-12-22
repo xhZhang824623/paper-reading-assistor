@@ -549,7 +549,7 @@ export const store = {
         const merged = await dbUpdateStatic((live, cursor, interrupted) => {
           let current = live || initial;
           if (cached?.state && !live) current = stripApiKeys(migrate(cached.state));
-          for (const edit of interrupted) current = reconcile(edit.base, edit.state, current);
+          for (const edit of interrupted) current = reconcile(edit.base, edit.state, current, edit.form);
           this.loadInfo.firstLegacy = !cursor && !live && !!incoming && hasMeaningfulUserData(incoming);
           const latest = consumeLegacy(current, incoming, cursor);
           return observeNotes(latest.state, latest.cursor, batch.map(x=>x.row));
@@ -654,10 +654,14 @@ export const store = {
         // A different v4 tab may have imported old-page edits while this
         // reader stayed open. Commit only this tab's changes to the live graph.
         const base = this._staticBase;
-        const committed = await dbUpdateStatic(live => ({
-          state: !live || serializeState(live) === serializeState(base)
-            ? snapshot : reconcile(base, snapshot, live),
-        }), entry);
+        let conflict = false;
+        const committed = await dbUpdateStatic(live => {
+          const state = !live || (!entry?.form && serializeState(live) === serializeState(base))
+            ? snapshot : reconcile(base, snapshot, live, entry?.form);
+          conflict = (state.syncConflicts?.length || 0) > (live?.syncConflicts?.length || 0);
+          return { state };
+        }, entry);
+        if (conflict) this.notify('conflict');
         this._staticBase = snapshot;
         writeLocalFallbackCache(serializeState(committed), now, false, true);
       } else if (hasIndexedDB()) {
@@ -739,7 +743,7 @@ export const store = {
 
   // Callers that announce success must await durable, or use commit() for a
   // destructive operation. A queued request is not a directory acknowledgement.
-  save() {
+  save(form = null) {
     try {
       const previous = this._keys;
       this._rememberKeys();
@@ -753,7 +757,10 @@ export const store = {
       }
       const entry = this._entry(stripApiKeys(this.state));
       const remote = this.storageMode === 'dropbox-local';
-      if (this._staticBase && !remote && !this._linked) entry.staticSave = true;
+      if (this._staticBase && !remote && !this._linked) {
+        entry.staticSave = true;
+        if (form) entry.form = form;
+      }
       const durable = this._cache(entry.state, entry);
       this._pending = entry;
       this.syncStatus = 'syncing';

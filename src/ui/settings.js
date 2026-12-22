@@ -4,7 +4,7 @@ import { store, KEY_STATIC, KEY_V2, KEY_KEYS_V2, KEY_META_V2, PENDING } from '..
 import { $, html, raw, render, toast, confirmDialog, download } from './dom.js';
 import { PROVIDERS, EFFORTS, aiReady, testConnection, providerConfig } from '../ai/adapter.js';
 import { AI_PROVIDERS, newPaper, uid } from '../state/schema.js';
-import { exportJSON, mergeImport, knowledgeMarkdown } from '../domain/export.js';
+import { exportJSON, mergeImport, rememberRecords, knowledgeMarkdown } from '../domain/export.js';
 import { demoPaper } from '../data/demo-paper.js';
 import { dbRecovery } from '../state/db.js';
 import { applySettings } from '../main.js';
@@ -127,7 +127,7 @@ export async function show(container) {
         <div id="legacyPanel"></div>
         <input type="file" id="importFile" accept="application/json,.json" hidden>
         ${isDropbox ? html`<p class="hint">此处显示本地目录的读写状态。请在 Dropbox 客户端确认两台电脑同步完成后再重新加载，避免同时编辑。</p>` : ''}
-        <p class="hint">JSON 备份包含阅读记录，不含 API Key 和 PDF。恢复时只添加缺少的记录，已有内容保持不变。可重新导入同一份 PDF 关联论文。</p>
+        <p class="hint">${store.staticLibrary ? 'JSON 仅包含已保存的记录，不含未保存的编辑。保存失败时请先复制未保存的内容。' : 'JSON 备份包含阅读记录。'}备份不含 API Key 和 PDF。恢复时只添加缺少的记录，已有内容保持不变。可重新导入同一份 PDF 关联论文。</p>
         <div class="row" style="margin-top:12px">${s.papers.some(p => p.demo) ? html`<button class="btn" id="removeDemo">删除教学示例</button>` : html`<button class="btn" id="restoreDemo">恢复教学示例</button>`}<button class="btn btn-danger" id="wipeAll">${isDropbox ? '清除浏览器缓存和密钥…' : '清空本机全部数据…'}</button></div>
       </section>
 
@@ -188,16 +188,23 @@ export async function show(container) {
 
   const page = $('.page', container);
 
-  const saveReading = () => {
-    s.settings.fontSize = $('#setFont').value;
-    s.settings.theme = $('#setTheme').value;
-    s.settings.research = $('#setResearch').value.trim();
-    s.settings.readerLevel = $('#setLevel').value;
-    s.settings.autoVocab = $('#setAutoVocab').checked;
-    store.save();
-    applySettings();
-  };
-  $('#setFont').onchange = saveReading; $('#setTheme').onchange = saveReading; $('#setResearch').onchange = saveReading; $('#setLevel').onchange = saveReading; $('#setAutoVocab').onchange = saveReading;
+  // Recovery can refresh state while the controls still show older values.
+  for (const [selector, setting] of Object.entries({
+    setFont: 'fontSize', setTheme: 'theme', setResearch: 'research',
+    setLevel: 'readerLevel', setAutoVocab: 'autoVocab',
+  })) {
+    const input = $('#' + selector);
+    const value = () => input.type === 'checkbox' ? input.checked : input.value.trim();
+    let shown = value();
+    input.onchange = () => {
+      const next = value();
+      if (next === shown) return;
+      const before = shown;
+      s.settings[setting] = shown = next;
+      store.save({ setting, before });
+      applySettings();
+    };
+  }
 
   const readModel = sel => { const el = $(sel); if (!el) return ''; if (el.value !== '__custom__') return el.value.trim(); const custom = el.parentElement.querySelector('[data-custom-model]'); return custom ? custom.value.trim() : ''; };
   page.addEventListener('change', e => {
@@ -289,9 +296,14 @@ export async function show(container) {
       }
     };
   }
+  const seen = rememberRecords(s);
   async function exportLatest(conflictsOnly) {
     try {
       const latest = await store.latestSnapshot();
+      rememberRecords(latest, seen);
+      if (store.staticLibrary && store.lastSaveError) {
+        toast('保存失败。本次导出仅含已保存的记录，不含未保存的编辑。请另行复制未保存的内容。', {type:'error', sticky:true});
+      }
       if (conflictsOnly) download(JSON.stringify(latest.syncConflicts || [], null, 2), 'conflicts.json', 'application/json');
       else download(exportJSON(latest), 'paper-reading-backup-' + new Date().toISOString().slice(0, 10) + '.json', 'application/json');
     } catch {
@@ -307,10 +319,23 @@ export async function show(container) {
     if (!file) return;
     try {
       const parsed = JSON.parse(await file.text());
-      const { state, added } = mergeImport(s, parsed);
-      const r = store.replace(state);
-      if (r.ok) await r.durable;
-      if (r.ok) toast(`已恢复：论文 ${added.papers}，笔记 ${added.notes}，记录 ${added.events}，知识 ${added.knowledge}`, { type: 'ok', sticky: true });
+      let added;
+      if (store.staticLibrary) {
+        // The tab's settings form may predate a different tab's PDF import.
+        // Add only missing rows to the live graph in the file transaction.
+        await store.commit(draft => {
+          const result = mergeImport(draft, parsed, seen);
+          Object.assign(draft, result.state);
+          added = result.added;
+        }, undefined, { files: { checkLinks: true } });
+      } else {
+        const result = mergeImport(s, parsed);
+        const r = store.replace(result.state);
+        if (!r.ok) return;
+        await r.durable;
+        added = result.added;
+      }
+      toast(`已恢复：论文 ${added.papers}，笔记 ${added.notes}，记录 ${added.events}，知识 ${added.knowledge}`, { type: 'ok', sticky: true });
       show(container);
     } catch (err) { toast('恢复失败：' + (err.message || '文件无法读取'), { type: 'error' }); }
   };

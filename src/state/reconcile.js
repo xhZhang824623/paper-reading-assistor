@@ -48,12 +48,28 @@ export function remapMigration(state, renames) {
   return { state: copy, files };
 }
 
-export function reconcile(base, local, remote) {
+// A form can outlive a transaction that refreshed its tab's baseline.
+// Preserve the original comparison point for the fields it actually changed.
+function formBase(base, edit) {
+  if (!edit) return base;
+  if (edit.setting) return { ...base, settings: { ...base.settings, [edit.setting]: edit.before } };
+  const id = edit.paperId;
+  const row = base.reviews[id];
+  if (!row) return base;
+  const human = { ...row.human, ...edit.before };
+  return { ...base, reviews: { ...base.reviews, [id]: { ...row, human } } };
+}
+
+export function reconcile(base, local, remote, edit) {
   if (!remote) return structuredClone(local);
-  base ||= emptyState();
+  base = formBase(base || emptyState(), edit);
   const result = structuredClone(remote);
   const conflicts = [...(remote.syncConflicts || [])];
   function merge(a, b, c, path) {
+    // Two first drafts share the same blank form even before a row exists.
+    if (!a && object(b) && object(c) && /^reviews\.[^.]+\.human$/.test(path)) {
+      a = { summary: '', takeaways: '', gaps: '' };
+    }
     if (same(a, b) || same(b, c)) return c;
     if (same(a, c)) return b;
     if (object(b) && object(c) && (object(a) || !a)) {
@@ -62,7 +78,7 @@ export function reconcile(base, local, remote) {
     }
     // Routine position changes are transient. Preserve competing edits to
     // actual user content in a downloadable record, including deleted items.
-    if (!/^(current|layout)\.|\.(lastOpenedAt|readerPos|lastActiveAt|savedAt|humanSavedAt)(\.|$)/.test(path)) {
+    if (!/^(current|layout)\.|\.(lastOpenedAt|readerPos|lastActiveAt|savedAt|draftAt|humanSavedAt)(\.|$)/.test(path)) {
       conflicts.push({ path, local: b, directory: c, at: new Date().toISOString() });
     }
     return b === undefined ? c : b;

@@ -16,9 +16,15 @@ import { renderSvgFigures } from './figures.js';
 const NOTION_URL = 'https://app.notion.com/p/3f709d6e364e812a9181c4dcd9fb4da0';
 let autosave = null;
 
-export function destroy() { if (autosave) autosave.flush(); }
+function flushDraft() { autosave?.flush(); }
+export function destroy() {
+  window.removeEventListener('pagehide', flushDraft);
+  flushDraft();
+  autosave = null;
+}
 
 export function show(container, { id }) {
+  destroy();
   const s = store.state;
   const p = s.papers.find(x => x.id === id);
   if (!p) { render(container, html`<div class="page"><div class="empty">找不到这篇论文。<a href="#/library">回到论文库</a></div></div>`); return; }
@@ -71,18 +77,47 @@ export function show(container, { id }) {
     </div>
   </div>`);
 
+  // A file import can refresh the whole graph before this editor unmounts.
+  // Only submit changed inputs, based on the text the editor actually showed.
+  const inputs = { summary: $('#hSummary'), takeaways: $('#hTakeaways'), gaps: $('#hGaps') };
+  const shown = Object.fromEntries(Object.entries(inputs).map(([key, node]) => [key, node.value]));
+  const dirty = new Set();
+  const hint = $('#autosaveHint');
+  let sequence = 0;
   autosave = debounce(() => {
-    r.human.summary = $('#hSummary').value;
-    r.human.takeaways = $('#hTakeaways').value;
-    r.human.gaps = $('#hGaps').value;
-    r.draftAt = new Date().toISOString();
-    const res = store.save();
-    const hint = $('#autosaveHint');
-    if (!res.ok) hint.textContent = '保存失败，请导出备份';
-    else res.durable.then(() => { hint.textContent = '草稿已存本机 ' + fmtDateTime(r.draftAt); })
-      .catch(() => { hint.textContent = '保存失败，请导出备份'; });
+    const before = {};
+    const current = reviewFor(id);
+    for (const key of dirty) {
+      const text = inputs[key].value;
+      if (text === shown[key]) continue;
+      before[key] = shown[key];
+      current.human[key] = shown[key] = text;
+    }
+    dirty.clear();
+    if (!Object.keys(before).length) {
+      hint.textContent = store.lastSaveError ? '保存未确认，请先复制草稿' : '没有新改动';
+      return;
+    }
+    const at = current.draftAt = new Date().toISOString();
+    const revision = ++sequence;
+    const failed = () => {
+      if (revision === sequence) hint.textContent = '保存失败，请先复制草稿。JSON 不含未保存的编辑';
+    };
+    const res = store.save({ paperId: id, before });
+    if (!res.ok) failed();
+    else res.durable.then(() => {
+      if (revision === sequence) hint.textContent = '草稿已存本机 ' + fmtDateTime(at);
+    }, failed);
   }, 700);
-  ['#hSummary', '#hTakeaways', '#hGaps'].forEach(sel => { $(sel).oninput = () => { $('#autosaveHint').textContent = '正在保存…'; autosave(); }; });
+  window.addEventListener('pagehide', flushDraft);
+  for (const [key, node] of Object.entries(inputs)) {
+    node.oninput = () => {
+      sequence++;
+      dirty.add(key);
+      hint.textContent = '正在保存…';
+      autosave();
+    };
+  }
 
   $('#markReviewed').onclick = () => {
     autosave.flush();
