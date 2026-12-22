@@ -133,3 +133,16 @@ test('backup notes are matched against the original paper and reject a wrong has
   assert.equal(a.state.notes[0].text,'original');
   assert.equal(restorableNotes(a.state)[0].oldPage.text,'backed up version');
 });
+
+test('deletion after an old-page edit survives normalization and reconciliation', async () => {
+  const {normalize} = await import('../src/state/schema.js');
+  const {reconcile} = await import('../src/state/reconcile.js');
+  const {current,legacy,cursor} = fixture();
+  legacy.notes[0].text = 'retained edit';
+  legacy.pdfFilesIncluded = false;
+  const incoming = backupNotes(legacy,current);
+  const live = observeNotes(current,cursor,incoming).state;
+  const base = normalize(structuredClone(live));
+  const saved = reconcile(base,{...base,notes:[]},live);
+  assert.deepEqual(saved.notes,[]);
+});

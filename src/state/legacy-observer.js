@@ -1,3 +1,4 @@
+import { newNote } from './schema.js';
 // A legacy tab replaces one shared slot. Briefly stage just the changed
 // annotations, so a second replacement or an interrupted transaction cannot
 // make the observed edit disappear. Never stage a user's complete export.
@@ -22,7 +23,8 @@ function note(raw) {
   const a = raw.anchor;
   row.anchor = a ? pick(a,['kind','paperId','page','start','end','quote','prefix','suffix']) : null;
   if (Array.isArray(a?.rects)) row.anchor.rects = a.rects.map(r => pick(r,['x','y','w','h']));
-  return row;
+  // Keep the same property order as schema normalization for static three-way saves.
+  return newNote(row);
 }
 
 export function backupNotes(raw, state) {
