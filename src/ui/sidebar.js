@@ -19,7 +19,7 @@ export function initSidebar() {
     if (document.body.classList.contains('route-settings')) $('#setTheme').value = settings.theme;
   };
   const rail = matchMedia('(max-width: 960px)');
-  const syncToggle = () => { $('#sideToggle').disabled = rail.matches; };
+  const syncToggle = () => { $('#sideToggle').disabled = rail.matches || document.body.classList.contains('route-library'); };
   rail.addEventListener('change', syncToggle);
   syncToggle();
   $('#sideToggle').onclick = () => {
@@ -41,6 +41,7 @@ export function applySidebar() {
 
 export function updateSidebar(route = '', params = {}) {
   const s = store.state;
+  $('#sideToggle').disabled = route === 'library' || matchMedia('(max-width: 960px)').matches;
   const dark = s.settings.theme === 'dark';
   const theme = $('#themeBtn');
   theme.title = dark ? '切换至浅色' : '切换至深色';
@@ -53,7 +54,7 @@ export function updateSidebar(route = '', params = {}) {
   dueEl.classList.toggle('due', due > 0);
   dueEl.hidden = due === 0;
   $$('[data-route]').forEach(a => a.classList.toggle('active', a.dataset.route === route));
-  const recent = s.papers.filter(p => p.lastOpenedAt).sort((a, b) => b.lastOpenedAt.localeCompare(a.lastOpenedAt)).slice(0, 6);
+  const recent = route === 'library' || route === 'read' ? [] : s.papers.filter(p => p.lastOpenedAt).sort((a, b) => b.lastOpenedAt.localeCompare(a.lastOpenedAt)).slice(0, 6);
   render($('#recentPapers'), recent.length
     ? recent.map(p => html`<button class="recent-paper ${route === 'read' && params.id === p.id ? 'active' : ''}" data-open="${p.id}" title="${p.title}">${icon('file', 15)}<span class="truncate">${p.title}</span></button>`)
     : html`<div class="hint" style="padding:0 10px">还没有打开过论文</div>`);

@@ -1,3 +1,4 @@
+import { createNotesPanel } from './notes-panel.js';
 import { icon } from './icons.js';
 // Assistant panel: discussion thread, notes and knowledge for the current paper.
 import { store } from '../state/store.js';
@@ -13,7 +14,7 @@ import { diagramMarkup, initDiagram } from './diagram.js';
 import { renderDiagrams } from './mermaid.js';
 import { renderSvgFigures } from './figures.js';
 import { renderMath } from './math.js';
-import { anchorLabel, dehyphenate, highlightColorMeta } from '../domain/anchors.js';
+import { anchorLabel, dehyphenate } from '../domain/anchors.js';
 import { editKnowledgeModal, explanationModal, glossaryModal, kindBadge } from './knowledge.js';
 import { touchSession, activeSession } from '../domain/session.js';
 
@@ -22,7 +23,7 @@ const AI_ACTIONS = ['translate', 'explain', 'summarize', 'ask'];
 export function mountAssistant(root, ctx) {
   const state = {
     tab: 'notes',
-    showHighlights: true,
+
     askContext: null,
     askScope: 'page',
     parent: null,
@@ -36,7 +37,7 @@ export function mountAssistant(root, ctx) {
   function shell() {
     render(root, html`
       <div class="assistant-tabs">
-        <button data-tab="notes">笔记 <em id="cntNotes"></em></button>
+        <button data-tab="notes">批注 <em id="cntNotes"></em></button>
         <button data-tab="thread">讨论 <em id="cntThread"></em></button>
         <button data-tab="knowledge">知识 <em id="cntK"></em></button>
         <button class="icon-btn" data-close title="收起侧栏" aria-label="收起侧栏">${icon('close')}</button>
@@ -76,7 +77,6 @@ export function mountAssistant(root, ctx) {
     });
     $('#askSummary', root).onclick = () => runAction('summarize', null);
     $('#assistantBody', root).addEventListener('click', onBodyClick);
-    $('#assistantBody', root).addEventListener('change', e => { const cb = e.target.closest('[data-show-hl]'); if (cb) { state.showHighlights = cb.checked; refresh(); } });
   }
 
   function setTab(tab) {
@@ -86,7 +86,7 @@ export function mountAssistant(root, ctx) {
       b.classList.toggle('active', b.dataset.tab === tab);
       b.setAttribute('aria-pressed', String(b.dataset.tab === tab));
     });
-    $('#assistantRail span').textContent = tab === 'notes' ? '笔记' : tab === 'thread' ? '讨论' : '知识';
+    $('#assistantRail span').textContent = tab === 'notes' ? '批注' : tab === 'thread' ? '讨论' : '知识';
     refresh();
   }
 
@@ -102,7 +102,7 @@ export function mountAssistant(root, ctx) {
     counts();
     const body = $('#assistantBody', root);
     if (state.tab === 'thread') renderThread(body);
-    else if (state.tab === 'notes') renderNotes(body);
+    else if (state.tab === 'notes') panel.show();
     else renderKnowledge(body);
     if (ctx.onRefresh) { try { ctx.onRefresh(); } catch (err) { console.warn(err); } }
   }
@@ -184,37 +184,6 @@ export function mountAssistant(root, ctx) {
       return n ? html`<button class="btn btn-sm" data-glossary="${e.id}">导入术语表 · ${n}</button>` : '';
     }
     return html`<button class="btn btn-sm" data-concept="${e.id}">存为概念</button>`;
-  }
-
-  function renderNotes(body) {
-    const all = store.state.notes.filter(n => n.paperId === paper().id).slice().reverse();
-    const highlights = all.filter(n => n.type === 'highlight' && !n.text);
-    const notes = state.showHighlights ? all : all.filter(n => !(n.type === 'highlight' && !n.text));
-    const label = { highlight: '高亮', comment: '笔记', question: '疑问' };
-    const header = html`<div class="notes-head row-between"><span>${all.length - highlights.length} 条笔记与疑问</span><label class="checkbox"><input type="checkbox" data-show-hl ${state.showHighlights ? 'checked' : ''}> 显示高亮 (${highlights.length})</label></div>`;
-    const guide = html`<div class="notes-guide">选中原文后按 <kbd>H</kbd> 高亮，按 <kbd>B</kbd> 写笔记</div>`;
-    if (!notes.length) {
-      render(body, html`${header}<div class="notes-empty">${icon('note', 26)}${all.length ? '尚未写笔记，可勾选上方的高亮查看标记' : '选中原文就可以在旁边写下想法'}</div>${guide}`);
-      return;
-    }
-    render(body, html`${header}${notes.map(n => {
-      const cm = highlightColorMeta(n.color);
-      return html`<article class="note-card" data-note="${n.id}">
-        <header>
-          <i class="hl-swatch ${cm.id}" title="${cm.label}"></i>
-          <strong>${label[n.type]}${n.type === 'question' && n.resolved ? ' · 已解决' : ''}</strong>
-          <small>${relTime(n.at)}</small>
-          <button class="icon-btn" data-edit-note="${n.id}" title="编辑" aria-label="编辑">${icon('pen', 16)}</button>
-          <button class="icon-btn" data-del-note="${n.id}" title="删除" aria-label="删除">${icon('trash', 16)}</button>
-        </header>
-        ${n.quote ? html`<blockquote>${dehyphenate(n.quote).slice(0, 300)}</blockquote>` : ''}
-        ${n.text ? html`<p>${n.text}</p>` : ''}
-        <footer>
-          <button class="btn btn-ghost" data-jump-note="${n.id}">${icon('bookmark', 14)}${anchorLabel(n.anchor)} · 回到原文</button>
-          ${n.type === 'question' && !n.resolved ? html`<button class="btn btn-sm btn-ghost" data-resolve="${n.id}">标为已解决</button>` : ''}
-        </footer>
-      </article>`;
-    })}${guide}`);
   }
 
   function renderKnowledge(body) {
@@ -312,12 +281,6 @@ export function mountAssistant(root, ctx) {
     if (b.dataset.del) {
       if (await confirmDialog({ title: '删除这条记录？', message: '回答和你的反馈都会删除。', confirmText: '删除', danger: true })) { s.events = s.events.filter(x => x.id !== b.dataset.del); store.save(); refresh(); }
     }
-    if (b.dataset.jumpNote) { const n = s.notes.find(x => x.id === b.dataset.jumpNote); if (n && ctx.onJump) ctx.onJump(n.anchor, n.quote); }
-    if (b.dataset.editNote) { const n = s.notes.find(x => x.id === b.dataset.editNote); if (n && ctx.onEditNote) ctx.onEditNote(n); }
-    if (b.dataset.delNote) {
-      if (await confirmDialog({ title: '删除这条笔记？', message: '高亮和文字都会删除。', confirmText: '删除', danger: true })) { s.notes = s.notes.filter(x => x.id !== b.dataset.delNote); store.save(); refresh(); if (ctx.onNotesChanged) ctx.onNotesChanged(); }
-    }
-    if (b.dataset.resolve) { const n = s.notes.find(x => x.id === b.dataset.resolve); if (n) { n.resolved = true; store.save(); refresh(); } }
     if (b.dataset.addK !== undefined) editKnowledgeModal(null, refresh, { paperId: paper().id });
     if (b.dataset.editK) editKnowledgeModal(b.dataset.editK, refresh);
   }
@@ -333,6 +296,11 @@ export function mountAssistant(root, ctx) {
     const box = $('#askBox', root);
     const scopeEl = $('#askScope', root);
     if (!el || !box) return;
+    const blocked = paper().noAI || (!paper().demo && !aiReady(store.state.settings));
+    for (const button of [$('#askSend', root), $('#askSummary', root)]) {
+      button.disabled = blocked;
+      if (blocked) button.title = paper().noAI ? '本文已关闭 AI' : '请先在设置中配置 AI';
+    }
 
     if (state.image) {
       if (scopeEl) scopeEl.hidden = true;
@@ -385,6 +353,7 @@ export function mountAssistant(root, ctx) {
   }
 
   function send() {
+    if ($('#askSend', root).disabled) { toast($('#askSend', root).title); return; }
     const box = $('#askBox', root);
     const question = box.value.trim();
     if (!question) return;
@@ -514,6 +483,7 @@ export function mountAssistant(root, ctx) {
   }
 
   shell();
+  const panel = createNotesPanel($('#assistantBody', root), ctx);
   updateAskCtx();
   setTab(state.tab);
 
@@ -523,9 +493,10 @@ export function mountAssistant(root, ctx) {
     setTab,
     focusAsk,
     attachImage,
-    updateContext: updateAskCtx,
+    updateContext() { updateAskCtx(); panel.updatePage(); },
+    openNotes(kind) { ctx.onToggle(true); setTab('notes'); panel.reset(kind); },
     showEvent: id => reveal('thread', `[data-event="${id}"]`),
-    showNote: id => { state.showHighlights = true; return reveal('notes', `[data-note="${id}"]`); },
-    destroy() { state.destroyed = true; for (const c of state.controllers.values()) c.abort(); },
+    showNote(id) { ctx.onToggle(true); setTab('notes'); return panel.reveal(id); },
+    destroy() { panel.destroy(); state.destroyed = true; for (const c of state.controllers.values()) c.abort(); },
   };
 }

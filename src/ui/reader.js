@@ -1,3 +1,7 @@
+import { readerHeader, pageControls, bindPaging, updateZoomLabel, updatePager } from './reader-controls.js';
+import { listeners } from './controls.js';
+import { placeTools } from './reading-model.js';
+import { composeNote } from './note-composer.js';
 import { icon } from './icons.js';
 // Reader: PDF or text view on the left, assistant on the right, selection toolbar and popovers.
 import { store, paperById } from '../state/store.js';
@@ -45,46 +49,12 @@ export async function show(container, { id }) {
   R.drawerOpen = false;
   R.position = paper.readerPos || (paper.readerPos = {});
   render(container, html`<div class="reader">
-    <div class="reader-bar">
-      <div class="reader-name">
-        <a class="btn btn-ghost" href="#/library" title="回到论文库" aria-label="回到论文库">${icon('back', 19)}<span>论文库</span></a>
-        <button class="title" id="rTitle" title="${paper.title} · 编辑论文信息">${paper.title}<small>${PAPER_STATUS[paper.status]}${paper.demo ? ' · 教学示例' : ''}${paper.noAI ? ' · 不发 AI' : ''}</small></button>
-        <button id="backBtn" class="btn btn-sm" hidden></button>
-      </div>
-      <div class="page-controls">
-        <div id="pdfTools" hidden>
-          <button class="icon-btn" id="outlineBtn" aria-controls="outlinePanel" aria-expanded="false" title="目录" aria-label="目录">${icon('list')}</button>
-          <button class="icon-btn" id="searchBtn" aria-controls="searchPanel" aria-expanded="false" title="搜索全文 (Ctrl / ⌘ + F)" aria-label="搜索全文">${icon('search')}</button>
-        </div>
-        <div class="pager" id="pager" hidden>
-          <button class="icon-btn" id="prevPage" aria-label="上一页" title="上一页">${icon('prev')}</button>
-          <input id="pageInput" inputmode="numeric" autocomplete="off" value="1" aria-label="页码">
-          <span>/</span><span id="pageTotal">?</span>
-          <button class="icon-btn" id="nextPage" aria-label="下一页" title="下一页">${icon('next')}</button>
-          <span class="tool-rule"></span>
-          <button class="icon-btn" data-zoom="-1" title="缩小" aria-label="缩小">${icon('minus')}</button>
-          <button class="btn btn-ghost" data-zoom="auto" title="恢复自动缩放" id="zoomLabel">自动</button>
-          <button class="icon-btn" data-zoom="1" title="放大" aria-label="放大">${icon('plus')}</button>
-          <button class="icon-btn" data-zoom="fit" title="适应宽度" aria-label="适应宽度">${icon('fit')}</button>
-        </div>
-      </div>
-      <div class="reader-actions">
-        <button class="icon-btn" id="nightBtn" aria-pressed="false" title="PDF 夜间反色" aria-label="PDF 夜间反色" hidden>${icon('moon')}</button>
-        <button class="icon-btn" id="focusBtn" title="专注模式（F）" aria-label="专注模式" aria-pressed="false">${icon('focus')}</button>
-        <button id="assistantRail" class="btn btn-ghost" aria-controls="assistant" title="笔记、讨论与知识">${icon('panel')}<span>笔记</span></button>
-        <details class="menu-wrap" id="readMore">
-          <summary class="icon-btn" title="更多阅读工具" aria-label="更多阅读工具">${icon('more', 20)}</summary>
-          <div class="menu">
-            <button id="regionBtn" title="框选图、表或公式，截图发给模型（快捷键 I）" aria-pressed="false">截图提问</button>
-            ${paper.demo ? '' : html`<span class="row trans-ctl"><button id="transBtn" title="翻译全文，逐页对照，译文保存在本机">全文翻译</button><button id="transStop" hidden>停止</button><button id="transMenu" hidden>译文选项</button></span>`}
-            <button id="editMeta">编辑论文信息</button>
-            <button id="endBtn">结束阅读并复盘</button>
-          </div>
-        </details>
-      </div>
-    </div>
+    ${readerHeader(paper)}
     <div class="reader-body">
-      <div class="doc" id="doc"></div>
+      <div class="doc-column">
+        <div class="doc" id="doc"></div>
+        ${pageControls()}
+      </div>
       <nav class="pdf-panel" id="outlinePanel" aria-label="目录" hidden>
         <div class="row-between"><strong id="outlineTitle">目录</strong><button class="icon-btn" aria-label="关闭目录" data-panel-close>×</button></div>
         <div id="outlineItems"></div>
@@ -128,12 +98,19 @@ export async function show(container, { id }) {
     },
     onToggle: toggleAssistant,
     onJump: jumpTo,
-    onEditNote: n => noteEditor(n),
+    onEditNote: (note, rect) => editAnnotation({ note, rect }),
     onNotesChanged: refreshMarks,
     onRefresh: refreshMarkers,
   });
   wire();
+  const reader = R;
   await showDoc();
+  if (R !== reader) return;
+  const intent = location.hash.split('/')[3];
+  if (intent === 'notes' || intent === 'questions') {
+    R.assistant.openNotes(intent === 'questions' ? 'question' : 'all');
+    history.replaceState(null, '', '#/read/' + encodeURIComponent(id));
+  }
   if (location.hash.endsWith('/paste')) pasteModal();
 }
 
@@ -146,6 +123,7 @@ export async function destroy() {
   if (R.pdf) R.pdf.destroy();
   if (R.tr && R.tr.running) R.tr.running.abort();
   if (R.assistant) R.assistant.destroy();
+  R.disposeEdit?.();
   hideToolbar(); hidePopover();
   document.body.classList.remove('assistant-hidden', 'reader-focus', 'reader-resizing', 'region-mode');
   R = null;
@@ -170,6 +148,7 @@ function applyLayout() {
   document.body.classList.toggle('reader-focus', !!(R && R.focus));
   const f = $('#focusBtn');
   f.title = R.focus ? '退出专注（F）' : '专注模式（F）';
+  $('span', f).textContent = R.focus ? '退出专注' : '专注';
   f.setAttribute('aria-pressed', String(R.focus));
 }
 
@@ -196,7 +175,7 @@ async function showDoc() {
   if (R.pdf) { R.pdf.destroy(); R.pdf = null; }
   const rb = $('#regionBtn'); if (rb) rb.hidden = !(R.view === 'pdf' && paper.hasPdf);
   if (R.regionMode) setRegionMode(false);
-  const pager = $('#pager');
+  const pager = $('#controls');
   $('#pdfTools').hidden = true;
   R.assistant.updateContext();
   if (R.view === 'pdf' && paper.hasPdf) {
@@ -215,8 +194,8 @@ async function showDoc() {
     const pos = R.position;
     R.restoring = true;
     R.pdf = new PdfView(doc, {
-      onPageChange: () => { updatePager(); R.assistant.updateContext(); savePosition(); },
-      onScale: updateZoomLabel,
+      onPageChange: () => { updatePager(R.pdf); R.assistant.updateContext(); savePosition(); },
+      onScale: () => updateZoomLabel(R.pdf),
     });
     const pdf = R.pdf;
     try {
@@ -230,7 +209,7 @@ async function showDoc() {
     if (R?.pdf !== pdf) return;
     setNightMode(store.state.settings.pdfNight ?? (store.state.settings.theme === 'dark'));
     R.assistant.updateContext();
-    updateZoomLabel();
+    updateZoomLabel(R.pdf);
     R.pdf.setHighlights(notesFor(paper.id));
     refreshMarkers();
     R.pdf.setSide(renderSidePage);
@@ -249,11 +228,12 @@ async function showDoc() {
     if (R?.pdf !== pdf) return;
     // Only expose page controls once the final layout can accept navigation.
     pager.hidden = false;
+    $('#pager').hidden = false;
     $('#pdfTools').hidden = false;
     $('#nightBtn').hidden = false;
     $('#pageTotal').textContent = pdf.pageCount;
     pdf.restorePosition(pos.page || 1, pos.fraction);
-    updatePager();
+    updatePager(R.pdf);
     R.restoring = false;
   } else {
     doc.className = 'doc text-mode';
@@ -264,22 +244,6 @@ async function showDoc() {
     updateTransBar();
     const pos = R.position;
     if (pos.textScroll) doc.scrollTop = pos.textScroll;
-  }
-}
-
-function updatePager() {
-  const pdf = R.pdf;
-  $('#pageInput').value = pdf.current;
-  $('#prevPage').disabled = pdf.current <= 1;
-  $('#nextPage').disabled = pdf.current >= pdf.pageCount;
-}
-
-function updateZoomLabel() {
-  const el = $('#zoomLabel');
-  if (el && R?.pdf) {
-    el.textContent = Math.round(R.pdf.scale * 100) + '%';
-    el.setAttribute('aria-pressed', String(R.pdf.zoom === 'auto'));
-    $('[data-zoom="fit"]').setAttribute('aria-pressed', String(R.pdf.zoom === 'fit'));
   }
 }
 
@@ -614,31 +578,9 @@ function colorChoices(color, compact = false) {
   return HIGHLIGHT_COLORS.map(c => html`<button data-color="${c.id}" class="color-choice" title="${c.label}" aria-label="${c.label}" aria-pressed="${String(c.id === color)}"><i class="hl-swatch ${c.id}"></i>${compact ? '' : c.short}</button>`);
 }
 
-function wireColorChoices(pop, n) {
-  $$('[data-color]', pop).forEach(b => b.onclick = () => {
-    n.color = b.dataset.color;
-    $$('[data-color]', pop).forEach(choice => choice.setAttribute('aria-pressed', String(choice === b)));
-    store.save();
-    refreshMarks();
-  });
-}
-
-// Card shown when a highlight, mark or margin marker is clicked: the note itself, in place.
-function noteCard(n, rect) {
-  const pop = $('#popover');
-  const label = { highlight: '高亮', comment: '笔记', question: '疑问' };
-  render(pop, html`<div class="pop-head"><span class="badge ${n.type === 'question' ? 'badge-warn' : 'badge-accent'}">${label[n.type]}${n.type === 'question' && n.resolved ? ' · 已解决' : ''}</span><span class="muted">${fmtDateTime(n.at)}</span><button class="icon-btn" data-close aria-label="关闭">×</button></div>
-    ${n.quote ? html`<div class="quote" style="margin:4px 0 8px">${dehyphenate(n.quote).slice(0, 300)}</div>` : ''}
-    <div class="pop-body">${n.text ? n.text : html`<span class="muted">这条高亮还没有说明，点「编辑」可以补一句。</span>`}</div>
-    <div class="color-picker">${colorChoices(n.color)}</div>
-    <div class="pop-actions"><button class="btn btn-sm" data-edit>编辑</button>${n.type === 'question' && !n.resolved ? html`<button class="btn btn-sm" data-resolve>标为已解决</button>` : ''}<button class="btn btn-sm btn-ghost" data-side>在侧栏查看</button><span style="flex:1"></span><button class="btn btn-sm btn-ghost" data-delete>删除</button></div>`);
-  placePopover(rect);
-  wireColorChoices(pop, n);
-  pop.querySelector('[data-close]').onclick = hidePopover;
-  pop.querySelector('[data-edit]').onclick = () => noteEditor(n, rect);
-  pop.querySelector('[data-side]').onclick = () => { hidePopover(); R.assistant.showNote(n.id); };
-  pop.querySelector('[data-delete]').onclick = () => { store.state.notes = store.state.notes.filter(x => x.id !== n.id); store.save(); hidePopover(); refreshMarks(); toast('已删除'); };
-  const res = pop.querySelector('[data-resolve]'); if (res) res.onclick = () => { n.resolved = true; store.save(); hidePopover(); refreshMarks(); };
+function noteCard(n) {
+  hidePopover();
+  R.assistant.showNote(n.id);
 }
 
 // A margin marker may hold several notes and answers; list them, or open directly when there is one.
@@ -694,10 +636,9 @@ function showToolbar(rect) {
   const tb = $('#selToolbar');
   R.assistant.updateContext();
   tb.hidden = false;
-  const w = tb.offsetWidth || 360;
-  tb.style.left = Math.max(8, Math.min(rect.left + rect.width / 2 - w / 2, window.innerWidth - w - 8)) + 'px';
-  const y = rect.top < tb.offsetHeight + 16 ? rect.bottom + 8 : rect.top - tb.offsetHeight - 8;
-  tb.style.top = Math.max(8, Math.min(y, innerHeight - tb.offsetHeight - 8)) + 'px';
+  const pos = placeTools(rect, { width: tb.offsetWidth, height: tb.offsetHeight }, { width: innerWidth, height: innerHeight });
+  tb.style.left = pos.left + 'px';
+  tb.style.top = pos.top + 'px';
 }
 function hideToolbar() { const tb = $('#selToolbar'); if (tb) tb.hidden = true; }
 
@@ -712,7 +653,7 @@ function clearSelection() {
 // mouseup; keep the stored selection and the toolbar in step with what is actually selected.
 const onSelectionChange = debounce(() => {
   if (!R) return;
-  if ($('#modal').open) return;
+  if ($('#modal').open || R.disposeEdit) return;
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed) return;
   const info = readSelection();
@@ -722,7 +663,7 @@ const onSelectionChange = debounce(() => {
 function onMouseUp(e) {
   if (!e.target || e.target.nodeType !== 1) return;
   if (!R) return;
-  if (e.target.closest('#selToolbar, #popover, dialog, .assistant, .reader-bar, .pdf-panel')) return;
+  if (R.disposeEdit || e.target.closest('#selToolbar, #popover, dialog, .assistant, .reader-bar, .pdf-panel')) return;
   setTimeout(() => {
     if (!R) return;
     const sel = readSelection();
@@ -747,10 +688,10 @@ async function act(action, color = 'yellow') {
   if (action === 'highlight') {
     const note = addNote('highlight', sel, '', color);
     clearSelection();
-    if (note) note.durable.then(() => toast('已高亮 · ' + highlightColorMeta(color).label, { type: 'ok' })).catch(() => {});
+    if (note.ok) note.durable.then(() => toast('已高亮 · ' + highlightColorMeta(color).label, { type: 'ok' })).catch(() => {});
     return;
   }
-  if (action === 'note') return notePopover(sel);
+  if (action === 'note') return editAnnotation({ selection: sel, rect: sel.bounding });
   if (action === 'english') {
     const term = (sel.quoteClean || sel.quote).replace(/\s+/g, ' ').trim().slice(0, 240);
     const sentence = sentenceAround(sel.context, term);
@@ -769,7 +710,7 @@ function addNote(type, sel, text, color = 'yellow') {
   touchSession(store.state, R.paper.id);
   const r = store.save();
   refreshMarks();
-  return r.ok ? r : null;
+  return { ...r, note: n };
 }
 
 // ---------- popovers ----------
@@ -857,53 +798,30 @@ function aiTranslatePopover(sel) {
   pop.querySelector('[data-explain]').onclick = () => { hidePopover(); R.assistant.runAction('explain', sel); };
 }
 
-function notePopover(sel) {
-  const pop = $('#popover');
-  render(pop, html`<div class="pop-head"><span class="badge badge-accent">笔记</span><span class="truncate">${sel.quote.slice(0, 80)}</span><button class="icon-btn" data-close aria-label="关闭">×</button></div>
-    <textarea id="noteText" placeholder="我的理解、疑问，或和我的研究的关系…"></textarea>
-    <div class="pop-actions"><label class="checkbox"><input type="radio" name="ntype" value="comment" checked> 笔记</label><label class="checkbox"><input type="radio" name="ntype" value="question"> 疑问</label><span style="flex:1"></span><button class="btn btn-sm btn-primary" data-save>保存</button></div>`);
-  placePopover(sel.bounding);
-  const ta = $('#noteText'); ta.focus();
-  const save = () => {
-    const text = ta.value.trim();
-    if (!text) { ta.focus(); toast('请先输入内容'); return; }
-    const type = pop.querySelector('input[name=ntype]:checked').value;
-    const saved = addNote(type, sel, text);
-    if (!saved) return;
-    clearSelection();
-    hidePopover();
-    saved.durable.then(() => toast('笔记已存本机', { type: 'ok' })).catch(() => {});
-  };
-  pop.querySelector('[data-save]').onclick = save;
-  ta.onkeydown = e => { if (!e.isComposing && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); };
-  pop.querySelector('[data-close]').onclick = hidePopover;
-}
-
-function noteEditor(n, rect) {
-  const pop = $('#popover');
-  const label = { highlight: '高亮', comment: '笔记', question: '疑问' };
-  render(pop, html`<div class="pop-head"><span class="badge badge-accent">${label[n.type]}</span><span class="truncate">${n.quote.slice(0, 80)}</span><button class="icon-btn" data-close aria-label="关闭">×</button></div>
-    <div class="color-picker">${colorChoices(n.color)}</div>
-    <textarea id="noteText" placeholder="${n.type === 'highlight' ? '给这条高亮加一句说明（可选）' : ''}">${n.text}</textarea>
-    <div class="pop-actions"><button class="btn btn-sm btn-primary" data-save>保存</button>${n.type === 'question' && !n.resolved ? html`<button class="btn btn-sm" data-resolve>标为已解决</button>` : ''}<span style="flex:1"></span><button class="btn btn-sm btn-ghost" data-delete>删除</button></div>`);
-  wireColorChoices(pop, n);
-  placePopover(rect || { left: window.innerWidth / 2 - 220, top: 120, bottom: 120, width: 0 });
-  const ta = $('#noteText'); ta.focus();
-  pop.querySelector('[data-save]').onclick = () => {
-    const text = ta.value.trim();
-    if (!text && n.type !== 'highlight') { ta.focus(); toast('请先输入内容'); return; }
-    n.text = text;
-    if (n.type === 'highlight' && text) n.type = 'comment';
-    const saved = store.save();
-    if (!saved.ok) return;
-    hidePopover();
-    refreshMarks();
-    saved.durable.then(() => toast('笔记修改已存本机', { type: 'ok' })).catch(() => {});
-  };
-  ta.onkeydown = e => { if (!e.isComposing && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) pop.querySelector('[data-save]').click(); };
-  pop.querySelector('[data-delete]').onclick = () => { store.state.notes = store.state.notes.filter(x => x.id !== n.id); store.save(); hidePopover(); refreshMarks(); toast('已删除'); };
-  const res = pop.querySelector('[data-resolve]'); if (res) res.onclick = () => { n.resolved = true; store.save(); hidePopover(); refreshMarks(); };
-  pop.querySelector('[data-close]').onclick = hidePopover;
+function editAnnotation({ note = null, selection = null, rect }) {
+  if (R.disposeEdit) return;
+  hideToolbar();
+  const reader = R;
+  // Reuse the note after an unconfirmed save so retry cannot duplicate it.
+  let target = note;
+  R.disposeEdit = composeNote({
+    paperId: R.paper.id, note, selection, rect,
+    save(patch) {
+      if (!target) {
+        const result = addNote(patch.type, selection, patch.text, patch.color);
+        target = result.note;
+        return result;
+      }
+      Object.assign(target, patch);
+      const saved = store.save();
+      refreshMarks();
+      return saved;
+    },
+    close() {
+      reader.disposeEdit = null;
+      if (R === reader) clearSelection();
+    },
+  });
 }
 
 function pasteModal() {
@@ -923,7 +841,7 @@ function pasteModal() {
 function setNightMode(on) {
   document.body.dataset.theme = on ? 'dark' : store.state.settings.theme || 'light';
   $('#doc').classList.toggle('pdf-dark-page', on);
-  render($('#nightBtn'), icon(on ? 'sun' : 'moon'));
+  render($('#nightBtn'), html`${icon(on ? 'sun' : 'moon')}<span>${on ? '白纸' : '夜读'}</span>`);
   $('#nightBtn').title = on ? '切换为白纸' : 'PDF 夜间反色';
   $('#nightBtn').setAttribute('aria-pressed', String(on));
 }
@@ -931,17 +849,19 @@ function setNightMode(on) {
 function updateBackButton() {
   const back = $('#backBtn'), prev = R.history.at(-1);
   back.hidden = !prev;
-  back.title = prev ? `回到第 ${prev.page} 页` : '';
+  back.title = prev?.page ? `回到第 ${prev.page} 页` : '返回阅读位置';
   back.setAttribute('aria-label', back.title);
-  render(back, prev ? html`↩ <span>第 ${prev.page} 页</span>` : '');
+  render(back, prev ? html`↩ <span>${prev.page ? `第 ${prev.page} 页` : '返回原位'}</span>` : '');
 }
 
 function navigatePdf(page, { rect = null, yRatio = 0 } = {}) {
   const pdf = R.pdf, doc = $('#doc');
   if (!pdf?.pages[page - 1]) { toast('找不到对应页面'); return; }
   if (R.sel) clearSelection();
-  if (pdf.current !== page) {
-    R.history.push({ page: pdf.current, scrollTop: doc.scrollTop, scrollLeft: doc.scrollLeft });
+  if (pdf.current !== page || rect || yRatio) {
+    const point = pdf.readingPoint();
+    R.history.push({ page: pdf.current, fraction: point?.fraction, scrollLeft: doc.scrollLeft });
+    if (R.history.length > 60) R.history.shift();
     updateBackButton();
   }
   if (rect) {
@@ -954,7 +874,14 @@ function navigateBack() {
   const prev = R.history.pop();
   if (!prev) return;
   updateBackButton();
-  $('#doc').scrollTo(prev.scrollLeft, prev.scrollTop);
+  if (prev.page) {
+    R.pdf.restorePosition(prev.page, prev.fraction);
+    $('#doc').scrollLeft = prev.scrollLeft;
+    updatePager(R.pdf);
+    R.assistant.updateContext();
+  } else $('#doc').scrollTop = prev.scrollTop;
+  $$('.region-flash').forEach(el => el.remove());
+  savePosition();
 }
 
 function setPanel(name = '') {
@@ -1143,6 +1070,8 @@ function jumpText(anchor, quote) {
   if (!loc) { toast('原文片段已变化，请按引用内容查找'); return; }
   const block = $$('#article [data-start]').find(b => Number(b.dataset.start) <= loc.start && Number(b.dataset.end) >= loc.start);
   if (!block) return;
+  R.history.push({ scrollTop: $('#doc').scrollTop });
+  updateBackButton();
   block.scrollIntoView({ block: 'center', behavior: 'smooth' });
   block.style.transition = 'background .3s'; block.style.background = 'var(--accent-soft)';
   setTimeout(() => { block.style.background = ''; }, 1200);
@@ -1260,7 +1189,8 @@ const savePosition = debounce((leaving = false) => {
 
 // ---------- wiring ----------
 function wire() {
-  const on = (target, type, fn, opts) => { target.addEventListener(type, fn, opts); R.off.push(() => target.removeEventListener(type, fn, opts)); };
+  const { on, dispose } = listeners();
+  R.off.push(dispose);
   on(narrow, 'change', () => { R.drawerOpen = false; applyLayout(); });
   on(window, 'pagehide', () => savePosition.flush(true));
   on(document, 'click', e => {
@@ -1272,6 +1202,13 @@ function wire() {
     const button = $('[data-act="' + act + '"]', $('#selToolbar'));
     if (!button.querySelector('svg')) button.insertAdjacentHTML('afterbegin', String(icon(glyph, 15)) + ' ');
   }
+  wireSelection(on);
+  wireDocument(on);
+  wirePanels();
+  wireLayout(on);
+}
+
+function wireSelection(on) {
   on(document, 'mouseup', onMouseUp);
   on(document, 'selectionchange', onSelectionChange);
   on(document, 'mousedown', e => { if (!e.target.closest('#selToolbar')) { /* keep popover unless clicking outside it */ if (!e.target.closest('#popover') && !e.target.closest('dialog')) { const pop = $('#popover'); if (!pop.hidden && !pop.querySelector('textarea')) hidePopover(); } } });
@@ -1282,7 +1219,17 @@ function wire() {
     if (b) act(b.dataset.act || 'highlight', b.dataset.color);
   });
   on(document, 'keydown', onKey);
-  on($('#doc'), 'scroll', () => savePosition(), { passive: true });
+}
+
+function wireDocument(on) {
+  on($('#doc'), 'scroll', () => {
+    savePosition();
+    if (!$('#selToolbar').hidden) {
+      const sel = readSelection();
+      if (sel && sel.bounding.bottom > 0 && sel.bounding.top < innerHeight) showToolbar(sel.bounding);
+      else hideToolbar();
+    }
+  }, { passive:true });
   on($('#doc'), 'click', e => {
     const bar = e.target.closest('[data-tr], [data-src]');
     if (bar) { onTextBarClick(bar); return; }
@@ -1297,6 +1244,9 @@ function wire() {
     const ref = referenceAtClick(e);
     if (ref) previewReference(ref, { left: e.clientX, top: e.clientY - 6, bottom: e.clientY + 6 });
   });
+}
+
+function wirePanels() {
   $('#rTitle').onclick = () => editPaperModal(R.paper.id, p => {
     const t = $('#rTitle');
     if (!t) return;
@@ -1321,32 +1271,16 @@ function wire() {
     setNightMode(settings.pdfNight);
     store.save();
   };
+}
+
+function wireLayout(on) {
   $('#regionBtn').onclick = () => setRegionMode(!R.regionMode);
   on($('#doc'), 'pointerdown', regionPointerDown);
   $('#focusBtn').onclick = () => { R.focus = !R.focus; applyLayout(); };
   $('#assistantRail').onclick = () => toggleAssistant(document.body.classList.contains('assistant-hidden'));
   const tb = $('#transBtn'); if (tb) { tb.onclick = onTransBtn; $('#transStop').onclick = () => { if (R.tr.running) R.tr.running.abort(); }; $('#transMenu').onclick = onTransMenu; }
   $('#endBtn').onclick = endReading;
-  $('#prevPage').onclick = () => R.pdf.goTo(R.pdf.current - 1);
-  $('#nextPage').onclick = () => R.pdf.goTo(R.pdf.current + 1);
-  $('#pager').onclick = e => {
-    const zoom = e.target.closest('[data-zoom]')?.dataset.zoom;
-    if (!zoom || !R.pdf) return;
-    if (zoom === 'auto' || zoom === 'fit') R.pdf.setZoom(zoom);
-    else R.pdf.zoomStep(Number(zoom));
-    savePosition();
-  };
-  $('#pageInput').onchange = e => {
-    const n = Number(e.target.value);
-    if (Number.isInteger(n) && R.pdf && n >= 1 && n <= R.pdf.pageCount) R.pdf.goTo(n);
-    else if (R.pdf) updatePager();
-  };
-  $('#pageInput').onkeydown = e => {
-    if (e.key !== 'Enter' || !R.pdf) return;
-    // Pressing Enter on the existing value does not fire a change event.
-    if (Number(e.target.value) === R.pdf.current) R.pdf.goTo(R.pdf.current);
-    e.target.blur();
-  };
+  bindPaging(() => R.pdf, savePosition);
   // divider drag
   const divider = $('#divider');
   let dragging = false;
@@ -1358,7 +1292,7 @@ function wire() {
 }
 
 function onKey(e) {
-  if (!R) return;
+  if (!R || R.disposeEdit || $('#modal').open) return;
   if (!$('#modal').open && !$('#pdfTools').hidden && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
     e.preventDefault();
     setPanel('search');
