@@ -1,6 +1,7 @@
 // Persistence, Dropbox local-directory sync (`serve.py` -> `data/`), IndexedDB fallback,
 // and local-only API key isolation (`localStorage['paper-reading-keys-v2']`).
-import { consumeLegacy } from './legacy-inbox.js';
+import { stagedNotes, stageChanges, acknowledgeNotes, backupNotes } from './legacy-observer.js';
+import { consumeLegacy, observeNotes } from './legacy-inbox.js';
 import { sha256Hex } from '../domain/sha256.js';
 import { reconcile, prepareMigration, remapMigration, applySnapshot } from './reconcile.js';
 import { emptyState, normalize, newPaper, uid } from './schema.js';
@@ -530,6 +531,8 @@ export const store = {
         let cached;
         try { cached = JSON.parse(getLocalStorage()?.getItem(KEY_STATIC) || 'null'); }
         catch { this.loadInfo.corrupt = true; }
+        const ls = getLocalStorage();
+        const batch = stagedNotes(ls);
         const incoming = local.source === 'v2' && local.state ? stripApiKeys(local.state) : null;
         const initial = stripApiKeys(this.state);
         // A synchronous per-writer journal survives an interrupted ordinary
@@ -539,8 +542,11 @@ export const store = {
           let current = live || initial;
           if (cached?.state && !live) current = stripApiKeys(migrate(cached.state));
           for (const edit of interrupted) current = reconcile(edit.base, edit.state, current);
-          return consumeLegacy(current, incoming, cursor);
+          this.loadInfo.firstLegacy = !cursor && !live && !!incoming && hasMeaningfulUserData(incoming);
+          const latest = consumeLegacy(current, incoming, cursor);
+          return observeNotes(latest.state, latest.cursor, batch.map(x=>x.row));
         }, null, staged);
+        acknowledgeNotes(ls,batch);
         this.state = finalizeState(migrate(merged));
         this._staticBase = stripApiKeys(this.state);
         this._staticError = null;
@@ -574,6 +580,18 @@ export const store = {
       this._retry();
     } finally { this._initializing = false; }
     return this.state;
+  },
+
+  async recoverOldNotes(raw) {
+    if (!this._staticBase || this._linked || this._staticError) throw Error('仅支持已完成升级的浏览器资料');
+    const rows = backupNotes(raw,this.state);
+    await this.flush();
+    const revision = this._revision;
+    const merged = await dbUpdateStatic((live,cursor) => observeNotes(live,cursor,rows,'backup'));
+    if (revision !== this._revision) throw Error('已写入，请刷新核对正在编辑的内容');
+    this._staticBase = structuredClone(merged);
+    applySnapshot(this.state, mergeLocalApiKeys(merged));
+    this.notify('sync');
   },
 
   _rememberKeys() {
@@ -877,10 +895,25 @@ export const store = {
 };
 
 if (typeof globalThis.addEventListener === 'function') {
-  globalThis.addEventListener('storage', event => {
-    if (event.key !== KEY_V2 || !store._staticBase || store._linked || !readLocalApiKeys()) return;
-    try { redactLegacy(event.newValue); }
-    catch (error) { store._failed(error); }
+  globalThis.addEventListener('storage', async event => {
+    if (event.key !== KEY_V2 || !store._staticBase || store._linked || !event.newValue ||
+        event.storageArea !== getLocalStorage()) return;
+    const ls = getLocalStorage();
+    try {
+      if (readLocalApiKeys()) redactLegacy(event.newValue);
+      if (!stageChanges(ls,event.oldValue,event.newValue)) return;
+      const batch = stagedNotes(ls);
+      // Never refresh or mutate an active editor. A concurrent v4 save
+      // reconciles against the live transaction in _cache.
+      const merged = await dbUpdateStatic((live,cursor) =>
+        observeNotes(live,cursor,batch.map(x=>x.row)));
+      acknowledgeNotes(ls,batch);
+      if (merged.syncConflicts?.length > (store.state.syncConflicts?.length || 0))
+        store.notify('legacy-conflict');
+    } catch (error) {
+      store._failed(error);
+      store.notify('legacy-failed');
+    }
   });
   for (const event of ['online','focus']) globalThis.addEventListener(event, () => store.resume());
   globalThis.addEventListener('pagehide', () => { if (store._pending) store.flush(); });

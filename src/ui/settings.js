@@ -1,3 +1,4 @@
+import { INBOX } from '../state/legacy-observer.js';
 import { restorableNotes } from '../state/legacy-inbox.js';
 import { store, KEY_STATIC, KEY_V2, KEY_KEYS_V2, KEY_META_V2, PENDING } from '../state/store.js';
 import { $, html, raw, render, toast, confirmDialog, download } from './dom.js';
@@ -118,6 +119,11 @@ export async function show(container) {
           <button class="btn" id="importJson">从备份恢复…</button>
           <button class="btn" id="exportKnowledge">导出知识（Markdown）</button>
         </div>
+        ${store._staticBase && !isDropbox ? html`<div class="row" style="margin:12px 0">
+          <button id="oldBackup" class="btn">找回旧页批注</button>
+          <input type="file" id="oldBackupFile" accept="application/json,.json" hidden>
+          <span class="hint">请先从每个旧页分别导出 JSON，再逐份选择。仅补入已匹配论文的批注，同条差异保留供核对。</span>
+        </div>` : ''}
         ${restorableNotes(s).map(x => html`<details class="legacy-conflict">
           <summary>旧版笔记冲突 · ${(x.oldPage || x.before).quote || '无摘录'}</summary>
           <p>当前内容 · ${x.current ? x.current.text || '高亮' : '已删除'}</p>
@@ -236,6 +242,22 @@ export async function show(container) {
     if (recovery) download(JSON.stringify(recovery, null, 2), 'recovery.json', 'application/json');
     else toast('暂无未确认操作副本');
   };
+  const oldFile = $('#oldBackupFile',container);
+  if (oldFile) {
+    $('#oldBackup',container).onclick = () => oldFile.click();
+    oldFile.onchange = async () => {
+      const file = oldFile.files[0];
+      oldFile.value = '';
+      if (!file) return;
+      try {
+        await store.recoverOldNotes(JSON.parse(await file.text()));
+        await show(container);
+        toast('旧页批注已核对，原有笔记保留。请查看冲突记录。', {type:'ok'});
+      } catch {
+        toast('未确认恢复结果。请保留每份原件，核对论文与批注，稍后重试。', {type:'error'});
+      }
+    };
+  }
   for (const button of container.querySelectorAll('[data-recover-legacy]')) {
     button.onclick = async () => {
       button.disabled = true;
@@ -289,7 +311,7 @@ export async function show(container) {
       localStorage.removeItem(KEY_V2);
       localStorage.removeItem(KEY_KEYS_V2);
       localStorage.removeItem(KEY_META_V2);
-      for (const key of Object.keys(localStorage)) if (key.startsWith(PENDING)) localStorage.removeItem(key);
+      for (const key of Object.keys(localStorage)) if (key.startsWith(PENDING) || key.startsWith(INBOX)) localStorage.removeItem(key);
     } catch {}
     try { indexedDB.deleteDatabase('paper-reading-files'); } catch {}
     location.hash = '#/home';

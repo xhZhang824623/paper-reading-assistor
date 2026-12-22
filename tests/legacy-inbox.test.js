@@ -1,6 +1,7 @@
+import { backupNotes, stagedNotes, stageChanges, acknowledgeNotes } from '../src/state/legacy-observer.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { consumeLegacy, restorableNotes } from '../src/state/legacy-inbox.js';
+import { consumeLegacy, restorableNotes, observeNotes } from '../src/state/legacy-inbox.js';
 import { legacyFraction } from '../src/domain/legacy-position.js';
 import { emptyState, newNote, newPaper } from '../src/state/schema.js';
 
@@ -67,7 +68,7 @@ test('stale v3 records cannot resurrect deleted rows or orphan children', () => 
   const b = consumeLegacy(a.state,{...legacy,notes:[]},a.cursor);
   const c = consumeLegacy(b.state,legacy,b.cursor);
   assert.deepEqual(c.state.notes,[]);
-  assert.equal(restorableNotes(c.state).length,1);
+  assert.equal(restorableNotes(c.state).length,0); // stale original is not a newly edited alternative
   current.papers = [];
   legacy.notes.push(newNote({id:'late',paperId:'doc'}));
   const d = consumeLegacy(current,legacy,cursor);
@@ -86,11 +87,49 @@ test('v4 fraction takes precedence over old pixel layout, implausible geometry f
   assert.equal(legacyFraction({page:1,scrollTop:0},pages,{},view),undefined);
 });
 
-test('an unchanged note removed on v3 remains recoverable but is not re-added by stale v3', () => {
+test('a missing row gives no evidence of deletion by a legacy writer', () => {
   const { current, legacy, cursor } = fixture();
-  const deleted = consumeLegacy(current, {...legacy, notes:[]}, cursor);
-  assert.deepEqual(deleted.state.notes, []);
-  assert.equal(restorableNotes(deleted.state)[0].before.text,'original');
-  const stale = consumeLegacy(deleted.state,legacy,deleted.cursor);
-  assert.deepEqual(stale.state.notes, []);
+  const absent = consumeLegacy(current, {...legacy, notes:[]}, cursor);
+  assert.deepEqual(absent.state.notes, current.notes);
+  assert.deepEqual(consumeLegacy(absent.state,legacy,absent.cursor).state.notes,current.notes);
+});
+
+test('an old snapshot cannot revert an accepted edit or a later v4 edit', () => {
+  const { current, legacy, cursor } = fixture();
+  const changed = {...legacy.notes[0],text:'A'};
+  const a = observeNotes(current,cursor,[changed]);
+  const b = observeNotes(a.state,a.cursor,legacy.notes);
+  assert.equal(b.state.notes[0].text,'A');
+  b.state.notes[0].text='v4';
+  assert.deepEqual(observeNotes(b.state,b.cursor,[changed]),b);
+});
+
+test('typed bounded journal stages both versions without key fields and drains after acknowledgement', () => {
+  const { current, legacy } = fixture();
+  const rows = new Map();
+  const ls = {get length(){return rows.size;}, key:n=>[...rows.keys()][n],
+    getItem:k=>rows.get(k), setItem:(k,v)=>rows.set(k,v), removeItem:k=>rows.delete(k)};
+  legacy.notes[0].text='B';
+  legacy.notes[0].anchor={kind:'pdf',page:1,apiKey:'fixture-only',rects:[]};
+  for (let i=0;i<3;i++) stageChanges(ls,JSON.stringify(current),JSON.stringify(legacy));
+  const batch=stagedNotes(ls);
+  assert.deepEqual(batch.map(e=>e.row.text),['original','B']);
+  assert.equal(JSON.stringify(batch).includes('fixture-only'),false);
+  acknowledgeNotes(ls,batch);
+  assert.equal(ls.length,0);
+  const notes = Array.from({length:257},(_,i)=>newNote({id:'id'+i,paperId:'doc'}));
+  assert.throws(()=>stageChanges(ls,null,JSON.stringify({notes})),/暂存已满/);
+  assert.equal(ls.length,256);
+});
+
+test('backup notes are matched against the original paper and reject a wrong hash', () => {
+  const { current, legacy, cursor }=fixture();
+  current.papers[0].hash='test-hash';
+  legacy.pdfFilesIncluded=false;
+  assert.throws(()=>backupNotes(legacy,current),/匹配/);
+  legacy.papers[0].hash='test-hash';
+  legacy.notes[0].text='backed up version';
+  const a=observeNotes(current,cursor,backupNotes(legacy,current),'backup');
+  assert.equal(a.state.notes[0].text,'original');
+  assert.equal(restorableNotes(a.state)[0].oldPage.text,'backed up version');
 });

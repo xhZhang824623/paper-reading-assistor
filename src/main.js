@@ -55,12 +55,21 @@ async function boot() {
   if (store.lastSaveError) {
     toast(`存储初始化失败（${store.lastSaveError.message}）。请检查数据后刷新，修改前请先导出备份。`, { type: 'error' });
   }
+  if (store.loadInfo.firstLegacy && !store.lastSaveError) {
+    toast('旧页还开着？刷新前请在每个旧页分别从设置导出 JSON，另存原 PDF。然后到新版设置选择「找回旧页批注」，逐份核对。', {sticky:true});
+  }
   if (store.state.syncConflicts?.some(x => x.source === 'legacy-v3' && !x.restoredId)) {
     toast('旧版页面有冲突。两份内容已保留，请到设置查看、恢复笔记或导出冲突记录。', { sticky: true });
   }
   const fileConflict = () => toast('文件冲突：已保留目录版本。本机副本可在设置中选择“导出上次未确认的操作”找回。', { sticky: true });
   if (store.loadInfo.fileConflict) fileConflict();
+  let legacyAlert;
   store.subscribe(type => {
+    if (type === 'legacy-failed' || type === 'legacy-conflict') {
+      if (!legacyAlert?.isConnected) legacyAlert = toast(type === 'legacy-failed'
+        ? '部分旧页批注未确认保存。刷新前请在每个旧页分别导出 JSON。'
+        : '发现旧页的不同版本。先分别导出旧页 JSON，再重新打开新版设置核对冲突。', {sticky:true});
+    }
     if (type === 'file-conflict') fileConflict();
     if (type === 'save-failed') {
       toast('保存或同步未完成，请保留页面并检查设置中的存储状态。', { type: 'error' });

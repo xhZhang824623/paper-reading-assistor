@@ -237,6 +237,14 @@ async function showDoc() {
       width: window.innerWidth, height: window.innerHeight,
       scrollbar: doc.offsetWidth - doc.clientWidth,
     }, pdf.side);
+    // An estimated point must not silently replace the original pixel
+    // checkpoint. Keep one independent, reusable copy, never a history.
+    if (!Number.isFinite(pos.fraction) && pos.scrollTop > 0 && !pos.legacy) {
+      const {sidebarCollapsed,assistantVisible,assistantWidth} = store.state.layout;
+      pos.legacy = {page:pos.page || 1, scrollTop:pos.scrollTop, zoom:pos.zoom,
+        layout:{sidebarCollapsed,assistantVisible,assistantWidth}};
+    }
+    if (pos.legacy) offerOldPosition(pdf,pos.legacy);
     pdf.restorePosition(pos.page || 1, fraction);
     updatePager(R.pdf);
     R.restoring = false;
@@ -1168,6 +1176,32 @@ async function endReading() {
   savePosition.flush();
   store.save();
   location.hash = choice === 'finished' ? '#/review/' + paper.id : '#/home';
+}
+
+function offerOldPosition(pdf, original) {
+  const control = document.createElement('button');
+  control.type = 'button';
+  control.className = 'btn btn-sm';
+  control.dataset.oldPoint = '';
+  control.textContent = '旧页定位';
+  control.title = '旧页只保存了像素距离。恢复原窗口大小后可重新定位。';
+  $('#pager').append(control);
+  control.onclick = () => {
+    if (R?.pdf !== pdf) return;
+    if (pdf.zoom !== original.zoom) pdf.setZoom(original.zoom || 'auto');
+    const doc = $('#doc');
+    const estimated = legacyFraction(original,pdf.pages,original.layout || store.state.layout,{
+      width:window.innerWidth,height:window.innerHeight,scrollbar:doc.offsetWidth-doc.clientWidth,
+    },pdf.side);
+    pdf.restorePosition(original.page,estimated);
+    $('#pageInput').value = original.page;
+    toast('已回到旧版第 ' + original.page + ' 页。页内位置按当前窗口估算，可恢复原窗口大小再试。');
+    savePosition();
+  };
+  R.off.push(()=>control.remove());
+  if (!Number.isFinite(R.paper.readerPos.fraction)) {
+    toast('已回到旧版第 ' + original.page + ' 页。若位置偏移，请恢复原窗口大小后点「旧页定位」。');
+  }
 }
 
 // ---------- position persistence ----------
