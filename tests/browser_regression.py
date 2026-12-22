@@ -879,6 +879,251 @@ class Browser(unittest.TestCase):
         self.assertFalse(any(b'SYNTHETIC_ONLY_MIGRATION' in f.read_bytes()
                             for f in self.data.rglob('*') if f.is_file()))
 
+    def static_start(self, clear=False):
+        p = self.page
+        self.original = self.first_library(p)
+        if clear:
+            p.evaluate("""async()=>{
+                const db=await import('/src/state/db.js')
+                const s=await db.dbGetAppState()
+                s.notes=[]
+                await db.dbPutAppState(s)
+                localStorage.setItem('paper-reading-v2',JSON.stringify(s))
+            }""")
+        self.status = self.base+'api/storage/status'
+        p.context.route(self.status,lambda r:r.fulfill(status=404))
+        p.reload()
+        self.boot(p)
+        return p
+
+    def reopen(self,p,online=False):
+        ctx = p.context
+        p.evaluate('st.flush()')
+        p.close()
+        if online:
+            ctx.unroute(self.status)
+        return self.tab(ctx)
+
+    def revise(self,p,value):
+        p.evaluate("""async text=>{
+            st.state.notes[0].text=text
+            st.save()
+            await st.flush()
+        }""",value)
+
+    def check_revision(self,p,text):
+        self.ready_after_migration(p)
+        state=self.disk()
+        notes=[n['text'] for n in state['notes']]
+        conflicts=state.get('syncConflicts',[])
+        print(self._testMethodName,'disk',notes,'conflicts',len(conflicts),flush=True)
+        self.assertEqual([row['id'] for row in state['papers']],['p'])
+        self.assertEqual((self.data/'files/pdf/p').read_bytes(),self.original)
+        self.assertEqual(notes,[text])
+        self.assertEqual(conflicts,[])
+        fresh=self.tab()
+        fresh.evaluate("location.hash='#/read/p'")
+        expect(fresh.locator('#pageTotal')).to_have_text('3')
+        expect(fresh.locator('.pdf-hl.comment')).to_have_count(1)
+        fresh.locator('[data-tab="notes"]').click()
+        expect(fresh.locator('.note-card')).to_have_count(1)
+        expect(fresh.locator('.note-card')).to_contain_text(text)
+        fresh.evaluate('st.flush()')
+
+    def test_n2_mouse_note(self):
+        p=self.static_start(clear=True)
+        p.evaluate("location.hash='#/read/p'")
+        line='Unique1 line 0 in column 40.'
+        span=p.locator('.pdf-page[data-page="1"] .textLayer span').filter(has_text=line)
+        expect(span).to_be_visible()
+        span.scroll_into_view_if_needed()
+        box=span.bounding_box()
+        y=box['y']+box['height']/2
+        p.mouse.move(box['x']+1,y)
+        p.mouse.down()
+        p.mouse.move(box['x']+box['width']-1,y,steps=12)
+        p.mouse.up()
+        expect(p.locator('#selToolbar')).to_be_visible()
+        self.assertEqual(p.evaluate('getSelection().toString().trim()'),line)
+        p.locator('#selToolbar [data-act=note]').click()
+        p.locator('#noteText').fill('initial thought')
+        p.locator('#popover [data-save]').click()
+        expect(p.locator('.pdf-hl.comment')).to_have_count(1)
+        p=self.reopen(p)
+        p.evaluate("location.hash='#/read/p'")
+        p.locator('[data-tab="notes"]').click()
+        p.locator('[data-edit-note]').click()
+        expect(p.locator('#noteText')).to_have_value('initial thought')
+        p.locator('#noteText').fill('revised thought')
+        p.locator('#popover [data-save]').click()
+        expect(p.locator('.note-card')).to_contain_text('revised thought')
+        self.check_revision(self.reopen(p,True),'revised thought')
+
+    def test_n2_versions(self):
+        p=self.static_start()
+        for version in ('v1','v2','v3'):
+            self.revise(p,version)
+            p=self.reopen(p,version=='v3')
+        self.check_revision(p,'v3')
+
+    def test_n2_upload(self):
+        p=self.static_start()
+        self.revise(p,'v2')
+        edited=[]
+        def change(route):
+            self.assertTrue(p.evaluate('st._connecting'))
+            self.revise(p,'v3')
+            edited.append(p.evaluate("async()=>(await (await import('/src/state/db.js')).dbGetAppState()).notes[0].text"))
+            route.continue_()
+        p.route(self.base+'api/storage/files/pdf/p',change,times=1)
+        p.context.unroute(self.status)
+        p.evaluate('st.resume()')
+        self.assertEqual(edited,['v3'])
+        self.check_revision(p,'v3')
+
+    def test_n2_lost(self):
+        p=self.page
+        self.original=self.first_library(p)
+        url=self.base+'api/storage/state'
+        def ambiguous(route):
+            if route.request.method=='GET':
+                return route.continue_()
+            self.assertEqual(route.fetch().status,200)
+            route.abort()
+        p.route(url,ambiguous)
+        p.reload()
+        self.boot(p)
+        self.assertEqual(p.evaluate('st.syncStatus'),'error')
+        self.revise(p,'v2')
+        p.evaluate('st.resume()')
+        self.assertEqual(self.disk()['notes'][0]['text'],'v2')
+        self.revise(p,'v3')
+        p.unroute(url)
+        p.evaluate('st.resume()')
+        self.check_revision(p,'v3')
+
+    def test_n2_review(self):
+        p=self.static_start()
+        for version in ('v1','v2','v3'):
+            p.evaluate("""async text=>{
+                const {newKnowledge}=await import('/src/state/schema.js')
+                st.state.reviews.p.human.summary=text
+                if(!st.state.knowledge.length)
+                    st.state.knowledge.push(newKnowledge({id:'k',paperId:'p',term:'term'}))
+                st.state.knowledge[0].meaning=text
+                st.save()
+                await st.flush()
+            }""",version)
+            p=self.reopen(p,version=='v3')
+        state=self.disk()
+        self.assertEqual(state['reviews']['p']['human']['summary'],'v3')
+        self.assertEqual([v['meaning'] for v in state['knowledge']],['v3'])
+        self.check_revision(p,'incoming')
+
+    def test_n2_static_delete(self):
+        p=self.static_start()
+        p.evaluate("""async()=>{
+            const {newPaper}=await import('/src/state/schema.js')
+            st.state.papers.push(newPaper({id:'q',title:'to remove'}))
+            st.state.notes[0].text='to remove'
+            st.save()
+            await st.flush()
+        }""")
+        p=self.reopen(p)
+        p.evaluate("st.commit(s=>{s.notes=[];s.papers=s.papers.filter(x=>x.id!=='q')})")
+        self.ready_after_migration(self.reopen(p,True))
+        self.assertEqual([x['id'] for x in self.disk()['papers']],['p'])
+        self.assertEqual(self.disk()['notes'],[])
+
+    def test_n4_bounded_static(self):
+        p=self.static_start()
+        sizes=[]
+        for i in range(16):
+            measurement=p.evaluate("""async i=>{
+                const {DB_NAME,APP_STATE,dbPending}=await import('/src/state/db.js')
+                const read=r=>new Promise((ok,fail)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>fail(r.error)})
+                st.state.papers[0].abstract='s'.repeat(400000)
+                st.state.papers[0].readerPos={page:1+i%3,fraction:i/20}
+                if(i===15) st.state.settings.ai.providers.openai.apiKey='SYNTHETIC_ONLY_STATIC'
+                st.save()
+                await st.flush()
+                const db=await read(indexedDB.open(DB_NAME))
+                const rows=await read(db.transaction(APP_STATE).objectStore(APP_STATE).getAll())
+                db.close()
+                return [(await dbPending()).length,new Blob([JSON.stringify(rows)]).size,
+                    Object.keys(localStorage).filter(k=>k.startsWith('paper-reading-pending:')).length]
+            }""",i)
+            sizes.append(measurement)
+            p=self.reopen(p)
+        print('N4 [pending, IndexedDB app_state bytes, LS journal]',sizes,flush=True)
+        self.assertTrue(p.evaluate("st.state.settings.ai.providers.openai.apiKey==='SYNTHETIC_ONLY_STATIC'"))
+        self.assertLessEqual(max(n for n,_,_ in sizes),2)
+        self.assertLessEqual(max(n for _,_,n in sizes),2)
+        self.assertLess(max(size for _,size,_ in sizes),sizes[0][1]*2)
+        p=self.reopen(p,True)
+        self.check_revision(p,'incoming')
+        self.assertEqual(self.disk()['papers'][0]['readerPos']['fraction'],.75)
+        self.assertEqual(len(self.disk()['papers'][0]['abstract']),400000)
+        self.assertNotIn('SYNTHETIC_ONLY_STATIC',(self.data/'state.json').read_text())
+
+    def conflicting_translation(self, changed):
+        a=self.static_start()
+        b=self.tab(a.context)
+        b.route(self.status,lambda r:r.fulfill(status=404))
+        a.context.unroute(self.status)
+        a.evaluate('st.resume()')
+        self.ready_after_migration(a)
+        external=self.tab()
+        external.evaluate("""async()=>{
+            const db=await import('/src/state/db.js')
+            await db.dbPutTranslation('p',{map:{a:'external'}})
+        }""")
+        b.evaluate("""async changed=>{
+            const db=await import('/src/state/db.js')
+            if(changed) await db.dbPutTranslation('p',{map:{a:'local revision'}})
+            await db.dbPutText('p',{pages:['fresh text']})
+            st.state.papers[0].tags=['local tag']
+        }""",changed)
+        self.migration_mark(b,'b')
+        uploads=[]
+        b.on('response',lambda r:uploads.append(r.status) if r.request.method=='PUT'
+             and '/files/translations/' in r.url else None)
+        b.unroute(self.status)
+        b.evaluate('st.resume()')
+        target=self.data/'files/translations/p'
+        print(self._testMethodName,'B',b.evaluate('st.syncStatus'),'uploads',uploads,
+              'disk notes',len(self.disk()['notes']),flush=True)
+        self.assertEqual(json.loads(target.read_text())['map']['a'],'external')
+        self.assertEqual(b.evaluate('st.syncStatus'),'synced')
+        self.assertEqual(uploads,[412] if changed else [])
+        self.assertEqual(self.disk()['papers'][0]['tags'],['local tag'])
+        self.assertEqual(json.loads((self.data/'files/texts/p').read_text())['pages'],['fresh text'])
+        self.assertEqual([n['quote'] for n in self.disk()['notes']],['previous','b'])
+        if changed:
+            expect(b.locator('#toasts')).to_contain_text('冲突')
+            b.evaluate("location.hash='#/settings'")
+            with b.expect_download() as download:
+                b.locator('#exportRecovery').click()
+            self.assertIn('local revision',download.value.path().read_text())
+        else:
+            expect(b.locator('#toasts')).not_to_contain_text('冲突')
+        a.reload()
+        self.boot(a)
+        for client,label in [(b,'after-b'),(a,'after-a'),(self.tab(a.context),'new-tab')]:
+            self.ready_after_migration(client)
+            self.migration_mark(client,label)
+            self.assertEqual(client.evaluate('st.syncStatus'),'synced')
+        self.assertCountEqual([n['quote'] for n in self.disk()['notes']],
+                              ['previous','b','after-a','after-b','new-tab'])
+        self.assertEqual(json.loads(target.read_text())['map']['a'],'external')
+        self.assertEqual((self.data/'files/pdf/p').read_bytes(),self.original)
+
+    def test_n3_both_changed(self):
+        self.conflicting_translation(True)
+
+    def test_n3_external_only(self):
+        self.conflicting_translation(False)
+
     def test_migration(self):
         for i,p in enumerate((self.page, self.tab())):
             p.evaluate("""async i=>{

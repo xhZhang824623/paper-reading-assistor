@@ -108,7 +108,7 @@ async function remotePut(bucket, id, value, createOnly = false, prior = null) {
       const b = new Uint8Array(await (binary ? value : new Blob([JSON.stringify(value)])).arrayBuffer());
       if (a.length === b.length && a.every((v,i) => v === b[i])) return;
     }
-    throw new Error('同名文件已变化，已保留两边的数据，请检查后重试');
+    throw Object.assign(new Error('同名文件已变化，已保留两边的数据，请检查后重试'), { status: 412 });
   }
   if (!res.ok) throw new Error(`本地目录文件写入失败（HTTP ${res.status}）`);
 }
@@ -186,7 +186,24 @@ export async function dbDeletePaperFiles(id, etag, thumbs = []) {
 
 // Keep the last uncertain transaction outside the active state. This copy is
 // exportable and never replayed as a deletion after an ambiguous response.
-export const dbRecovery = () => hasIndexedDB() ? idbGet(APP_STATE, 'recovery') : null;
+export async function dbRecovery() {
+  if (!hasIndexedDB()) return null;
+  const recovery = await idbGet(APP_STATE, 'recovery');
+  const files = await withStore('readonly', s =>
+    s.getAll(IDBKeyRange.bound('conflict:', 'conflict:￿')), APP_STATE);
+  if (!files.length) return recovery;
+  for (const file of files) {
+    if (file.local instanceof Blob) {
+      file.local = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file.local);
+      });
+    }
+  }
+  return { ...recovery, fileConflicts: files };
+}
 export const dbSaveRecovery = data => idbPut(APP_STATE, 'recovery', data);
 
 // Full application state persistence in IndexedDB (v4 `app_state` store).
@@ -250,26 +267,41 @@ export function dbAcknowledge(entry) {
 // Track each destination independently. A state receipt says nothing about
 // translation batches completed since the state PUT. Persist the attempted
 // digest as well, in case the browser closes before receiving a file response.
-async function migrateFile(writer, bucket, id, value) {
+async function migrateFile({ writer, confirmed }, bucket, id, value, conflicts) {
   const key = 'migration:file:' + writer + ':' + bucket + '/' + id;
   const bytes = isBinary(bucket) ? new Uint8Array(await value.arrayBuffer())
     : new TextEncoder().encode(JSON.stringify(value));
   const digest = sha256Hex(bytes);
   const version = await idbGet(APP_STATE, key);
+  if (version?.skipped === digest) return false;
   let prior = version?.confirmed;
+  async function conflict() {
+    // Until the library has a receipt, a collision could mean a different
+    // library owns this key. Keep the original create-only protection.
+    if (!confirmed) throw new Error('目录文件已被修改，已保留两边的数据');
+    const path = bucket + '/' + id;
+    await idbPut(APP_STATE, 'conflict:' + path, { path, local: value, at: Date.now() });
+    await idbPut(APP_STATE, key, { confirmed: prior, skipped: digest });
+    conflicts.push(path);
+    return false;
+  }
   if (version?.pending) {
     const response = await fetch(fileUrl(bucket, id), { cache: 'no-store' });
     if (response.ok) {
       const current = sha256Hex(new Uint8Array(await response.arrayBuffer()));
       if (current === version.pending) prior = current;
-      else if (current !== prior) throw new Error('目录文件已被修改，已保留两边的数据');
+      else if (current !== prior) return conflict();
     } else if (response.status === 404) {
       prior = null;
     } else throw new Error('无法核对上次文件上传');
   }
   if (prior !== digest) {
     await idbPut(APP_STATE, key, { confirmed: prior, pending: digest });
-    await remotePut(bucket, id, value, true, prior);
+    try { await remotePut(bucket, id, value, true, prior); }
+    catch (error) {
+      if (error.status === 412) return conflict();
+      throw error;
+    }
   }
   if (version?.confirmed !== digest || version?.pending) {
     await idbPut(APP_STATE, key, { confirmed: digest });
@@ -278,7 +310,8 @@ async function migrateFile(writer, bucket, id, value) {
 }
 
 export async function dbMigrateLocalFilesToServer(state, files = {}, migration = null) {
-  if (!hasIndexedDB()) return { migrated: 0 };
+  const conflicts = [];
+  if (!hasIndexedDB()) return { migrated: 0, conflicts };
   let migrated = 0;
   for (const bucket of FILE_BUCKETS) {
     const name = bucket === THUMBS ? 'events' : 'papers';
@@ -287,11 +320,11 @@ export async function dbMigrateLocalFilesToServer(state, files = {}, migration =
       const value = await idbGet(bucket, key);
       if (value == null) continue;
       if (migration) {
-        if (!await migrateFile(migration.writer, bucket, id, value)) continue;
+        if (!await migrateFile(migration, bucket, id, value, conflicts)) continue;
       } else await remotePut(bucket, id, value, true);
       if (key !== id) await idbPut(bucket, id, value);
       migrated++;
     }
   }
-  return { migrated };
+  return { migrated, conflicts };
 }

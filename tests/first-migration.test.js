@@ -267,3 +267,217 @@ for (const scenario of ['idle', 'new-tab', '503-one', '503-both', 'late']) {
     if (expected.length === 1) assert.equal(server.count, 1);
   });
 }
+
+async function revision(tab, text) {
+  tab.state.notes[0].text = text;
+  tab.save();
+  await tab.flush();
+}
+
+function oneRevision(state, expected) {
+  assert.deepEqual(state.papers.map(p => p.id), ['p']);
+  assert.deepEqual(state.notes.map(n => n.text), [expected]);
+  assert.deepEqual(state.syncConflicts || [], []);
+}
+
+test('N2 closed static sessions edit one note in order', async t => {
+  const server = directory(t);
+  browser(library());
+  server.available = false;
+  for (const text of ['v1','v2','v3']) await revision(await newTab(), text);
+  server.available = true;
+  await newTab();
+  oneRevision(server.state, 'v3');
+});
+
+test('N2 existing unfolded journals have causal order', async t => {
+  const server = directory(t);
+  const state = library();
+  const storage = browser(state);
+  for (let i=1; i<=3; i++) {
+    const writer = 'session' + i;
+    const base = structuredClone(state);
+    state.notes[0].text = 'v' + i;
+    storage.set(PENDING + writer, JSON.stringify({writer, seq:1, at:i, legacy:true,
+      tabBase:true, staticFiles:true, base, state}));
+  }
+  storage.set(KEY_V2, JSON.stringify(state));
+  await newTab();
+  oneRevision(server.state, 'v3');
+});
+
+for (const fault of ['in-flight',503,'lost']) {
+  test('N2 same writer before and during first PUT ' + fault, async t => {
+    const server = directory(t);
+    browser(library());
+    server.available = false;
+    const a = await newTab();
+    await revision(a, 'v2');
+    server.available = true;
+    if (fault === 'in-flight') {
+      server.onPut = async () => { server.onPut = null; await revision(a,'v3'); };
+    } else {
+      server.fail = fault;
+      await a.resume();
+      assert.equal(a.syncStatus, 'error');
+      await revision(a,'v3');
+    }
+    await a.resume();
+    oneRevision(server.state, 'v3');
+  });
+}
+
+test('N2 direct first response lost, then edit twice', async t => {
+  const server = directory(t);
+  browser(library());
+  server.fail = 'lost';
+  const a = await newTab();
+  await revision(a,'v2');
+  await revision(a,'v3');
+  await a.resume();
+  oneRevision(server.state,'v3');
+});
+
+test('N2 sequential review and knowledge edits are not concurrent', async t => {
+  const server = directory(t);
+  const state = library();
+  const {newKnowledge} = await import('../src/state/schema.js');
+  state.knowledge.push(newKnowledge({id:'k',paperId:'p',meaning:'original'}));
+  browser(state);
+  server.available = false;
+  for (const text of ['one','two','three']) {
+    const tab = await newTab();
+    tab.state.reviews.p.human.summary = text;
+    tab.state.knowledge[0].meaning = text;
+    tab.save();
+    await tab.flush();
+  }
+  server.available = true;
+  await newTab();
+  assert.equal(server.state.reviews.p.human.summary,'three');
+  assert.equal(server.state.knowledge[0].meaning,'three');
+  oneRevision(server.state,'mine');
+});
+
+test('N4 sequential static openings leave a bounded journal', async t => {
+  const server = directory(t);
+  const storage = browser(library());
+  server.available = false;
+  for (let i=0; i<16; i++) {
+    const a = await newTab();
+    a.state.papers[0].readerPos = {page:i+1};
+    a.save();
+    await a.flush();
+  }
+  assert.equal([...storage.keys()].filter(k=>k.startsWith(PENDING)).length, 1);
+  server.available = true;
+  await newTab();
+  assert.equal(server.state.papers[0].readerPos.page,16);
+  oneRevision(server.state,'mine');
+});
+
+test('N2 later static deletion of a note or a paper wins over prior edits', async t => {
+  const server = directory(t);
+  const state = library();
+  state.papers.push(newPaper({id:'removed',title:'delete'}));
+  browser(state);
+  server.available = false;
+  await revision(await newTab(),'revised');
+  const b = await newTab();
+  await b.commit(s => { s.notes = []; s.papers = s.papers.filter(p=>p.id!=='removed'); });
+  server.available = true;
+  await newTab();
+  assert.deepEqual(server.state.papers.map(p=>p.id),['p']);
+  assert.deepEqual(server.state.notes,[]);
+});
+
+test('N2 concurrent first edits still preserve both note versions', async t => {
+  const server = directory(t);
+  browser(library());
+  server.available = false;
+  const a = await newTab(), b = await newTab();
+  await revision(a, 'from A');
+  await revision(b, 'from B');
+  server.available = true;
+  await b.resume();
+  assert.deepEqual(server.state.notes.map(n=>n.text).sort(),['from A','from B']);
+  assert.ok(server.state.syncConflicts.some(c=>c.path==='notes.n.text'));
+});
+
+test('N2 repeated 503 before the first checkpoint is accepted', async t => {
+  const server = directory(t);
+  browser(library());
+  server.available = false;
+  const a = await newTab();
+  server.available = true;
+  for (const text of ['v2','v3']) {
+    await revision(a,text);
+    server.fail = 503;
+    await a.resume();
+    assert.equal(a.syncStatus,'error');
+  }
+  await revision(a,'v4');
+  await a.resume();
+  oneRevision(server.state,'v4');
+});
+
+test('N4 a static upgrade compacts an existing chain of prior snapshots', async t => {
+  const server = directory(t);
+  const state = library();
+  const storage = browser(state);
+  server.available = false;
+  for (let i=1; i<=5; i++) {
+    const writer = 'prior' + i;
+    const base = structuredClone(state);
+    state.notes[0].text = 'v' + i;
+    storage.set(PENDING + writer, JSON.stringify({writer, seq:1, at:i, legacy:true,
+      tabBase:true, staticFiles:true, base, state}));
+  }
+  storage.set(KEY_V2, JSON.stringify(state));
+  const a = await newTab();
+  await revision(a,'latest');
+  assert.equal([...storage.keys()].filter(k=>k.startsWith(PENDING)).length,1);
+  server.available = true;
+  await a.resume();
+  oneRevision(server.state,'latest');
+});
+
+test('N2 an idle successor edits while its inherited snapshot is being uploaded', async t => {
+  const server = directory(t);
+  browser(library());
+  server.available = false;
+  await revision(await newTab(),'v2');
+  const b = await newTab();
+  server.available = true;
+  server.onPut = async () => { server.onPut = null; await revision(b,'v3'); };
+  await b.resume();
+  oneRevision(server.state,'v3');
+});
+
+test('N2 joined old tab edits after predecessor confirmed', async t => {
+  const server = directory(t);
+  browser(library());
+  server.available = false;
+  const a = await newTab();
+  await revision(a,'v2');
+  const b = await newTab();
+  server.available = true;
+  await a.resume();
+  await revision(b,'v3');
+  await b.resume();
+  oneRevision(server.state,'v3');
+});
+
+test('N4 inherited journal does not erase another active writer', async t => {
+  const server = directory(t);
+  browser(library());
+  server.available = false;
+  const a = await newTab(), b = await newTab();
+  await highlight(a,'one');
+  const c = await newTab();
+  await highlight(b,'two');
+  await highlight(c,'three');
+  server.available = true;
+  await a.resume();
+  assert.deepEqual(server.state.notes.map(n=>n.text).sort(), ['mine','one','three','two']);
+});

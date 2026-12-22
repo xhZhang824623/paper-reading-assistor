@@ -306,10 +306,16 @@ async function rememberMigration({ writer, seq, migration }) {
 
 // Each tab journals its own delta relative to its starting library. Older
 // versions only stored whole snapshots, already reflected in the live cache.
-function mergeUnlinked(snapshot, changes) {
+function mergeUnlinked(snapshot, changes, initial = false) {
   const interrupted = new Map(snapshot.events.filter(e => e.status === 'error').map(e => [e.id, e]));
+  // The live cache may already be a descendant of every queued edit.
+  // Start the first import at the earliest baseline, then advance in order.
+  if (initial) snapshot = changes.find(e => e.tabBase)?.base || snapshot;
   for (const entry of changes) {
     if (!entry.tabBase) continue;
+    // Advance this writer only when freezing its contribution. A retry of
+    // an older checkpoint has not yet incorporated intervening edits.
+    if (entry.writer === store._writer && entry.seq === store._revision) store._base = entry.state;
     // An older queued snapshot must not restart a stream interrupted on load.
     const events = entry.state.events.map(e =>
       e.status === 'streaming' && interrupted.has(e.id) ? interrupted.get(e.id) : e);
@@ -321,7 +327,7 @@ function mergeUnlinked(snapshot, changes) {
 async function migrateLibrary(changes, checkpoint, snapshot, remote) {
   const covered = Object.fromEntries(changes.map(e => [e.writer, e.seq]));
   if (!checkpoint) {
-    snapshot = mergeUnlinked(snapshot, changes);
+    snapshot = mergeUnlinked(snapshot, changes, true);
     // Preserve the existing receipt for an imported legacy backup. Static
     // sessions already have a durable writer ID independent of normalization.
     const writer = changes.length ? 'migration-' + changes[0].writer
@@ -370,7 +376,11 @@ async function resumeFiles({ writer, renames }, snapshot, directory, base) {
     uploads[name] = mapped.state[name].filter(row =>
       existing.has(row.id) || (before && !before.has(mapped.files[name][row.id])));
   }
-  await dbMigrateLocalFilesToServer(uploads, mapped.files, { writer });
+  const { conflicts } = await dbMigrateLocalFilesToServer(uploads, mapped.files, { writer, confirmed: true });
+  if (conflicts.length) {
+    store.loadInfo.fileConflict = true;
+    store.notify('file-conflict');
+  }
   return mapped;
 }
 
@@ -453,6 +463,7 @@ export const store = {
     clearTimeout(this._saveTimer);
     clearTimeout(this._retryTimer);
     this._writer = uid();
+    this._predecessors = [];
     this._revision = 0;
     this._initializing = true;
     this._pending = null;
@@ -491,6 +502,17 @@ export const store = {
         if (!this._linked && hasMeaningfulUserData(this.state)) setDbStorageMode('indexeddb');
         await this._connect();
       } else {
+        if (!this._linked) {
+          // Walk only the contiguous chain fully inherited by this page.
+          // Keep other branches and any in-flight checkpoint independent.
+          const entries = await pendingEntries();
+          let inherited = this._base;
+          for (const prev of entries.reverse()) {
+            if (!prev.legacy || !prev.tabBase || serializeState(prev.state) !== serializeState(inherited)) break;
+            this._predecessors.push({ writer: prev.writer, seq: prev.seq });
+            inherited = prev.base;
+          }
+        }
         await this._cache(stripApiKeys(this.state));
         this._synced();
         this._retry();
@@ -538,13 +560,21 @@ export const store = {
         }
       } catch {} // IndexedDB transaction below is independent of LS quota.
     }
-    if (!hasIndexedDB()) {
-      if (typeof window !== 'undefined' && (!wrote || !journaled)) throw new Error('浏览器没有可用的本机存储');
-      return Promise.resolve();
-    }
+    const inherited = entry?.legacy && this._predecessors;
     const write = async () => {
-      try { await dbPutAppState(snapshot, now, this._linked, entry); }
-      catch (error) { if (!wrote || !journaled) throw error; }
+      if (hasIndexedDB()) {
+        try { await dbPutAppState(snapshot, now, this._linked, entry); }
+        catch (error) { if (!wrote || !journaled) throw error; }
+      } else if (typeof window !== 'undefined' && (!wrote || !journaled)) {
+        throw new Error('浏览器没有可用的本机存储');
+      }
+      // Only retire the exact inherited revision after its successor is durable.
+      if (inherited?.length) {
+        const others = (await pendingEntries()).filter(e => e.writer !== entry.writer);
+        const covered = others.every(e => inherited.some(p => p.writer === e.writer && p.seq === e.seq));
+        if (covered) for (const prev of inherited) await acknowledge(prev);
+        this._predecessors = [];
+      }
     };
     const pending = Promise.resolve(this._idbWritePromise).then(write, write);
     this._idbWritePromise = pending.catch(() => {});

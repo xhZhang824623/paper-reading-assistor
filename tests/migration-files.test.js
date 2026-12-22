@@ -87,3 +87,21 @@ test('N1 file PUT response lost before another translation batch', async t => {
   await dbMigrateLocalFilesToServer(state, {}, versions);
   assert.deepEqual(JSON.parse(remote.get('translations')),local.get('translations'));
 });
+
+for (const changed of [true,false]) {
+  test('N3 confirmed library with external translation change, local edit ' + changed, async t => {
+    const {local,remote} = files(t);
+    const state = {papers:[{id:'p',hasPdf:true}],events:[]};
+    const migration = {writer:'local'};
+    local.set('translations',{map:{a:'first'}});
+    await dbMigrateLocalFilesToServer(state,{},migration);
+    remote.set('translations',JSON.stringify({map:{a:'external'}}));
+    if (changed) local.set('translations',{map:{a:'mine'}});
+    migration.confirmed = true;
+    const result = await dbMigrateLocalFilesToServer(state,{},migration);
+    assert.equal(result.conflicts?.length || 0,Number(changed));
+    assert.equal(JSON.parse(remote.get('translations')).map.a,'external');
+    const retry = await dbMigrateLocalFilesToServer(state,{},migration);
+    assert.equal(retry.conflicts?.length || 0,0);
+  });
+}
