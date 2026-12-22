@@ -555,6 +555,7 @@ class Browser(unittest.TestCase):
         if translation is not None:
             expect(p.locator('#transBtn')).to_have_text('对照译文')
             if p.locator('#transBtn').get_attribute('aria-pressed')!='true':
+                p.locator('#readMore summary').click()
                 p.locator('#transBtn').click()
             expect(p.locator('.zh-para').filter(has_text='新译文').first).to_be_visible()
         p.evaluate('st.flush()')
@@ -739,6 +740,7 @@ class Browser(unittest.TestCase):
         expect(p.locator('#pageTotal')).to_have_text('3')
         expect(p.locator('#transBtn')).to_have_text('全文翻译')
         with p.expect_request('**/mock/chat/completions'):
+            p.locator('#readMore summary').click()
             p.locator('#transBtn').click()
         def respond(route,translation):
             data=json.dumps({'choices':[{'delta':{'content':translation}}]})
@@ -1213,6 +1215,8 @@ class Browser(unittest.TestCase):
         p.locator('#nightBtn').wait_for()
 
     def submit_id(self,p):
+        if p.locator('#libMore').count():
+            p.locator('#libMore summary').click()
         p.locator('[data-identifier]').first.click()
         p.locator('#identifier').fill('2612.12345')
         p.locator('#idImportSubmit').click()
@@ -1335,6 +1339,7 @@ class Browser(unittest.TestCase):
         p.reload()
         self.boot(p)
         p.locator('#nightBtn').wait_for()
+        p.locator('[data-tab="thread"]').click()
         p.locator('[data-retry="old"]').click()
         p.wait_for_function("st.state.events.at(-1).status==='error'")
         self.assertEqual(len(requests),1)
@@ -1346,6 +1351,7 @@ class Browser(unittest.TestCase):
         p.reload()
         self.boot(p)
         p.locator('#nightBtn').wait_for()
+        p.locator('[data-tab="thread"]').click()
         p.locator('[data-retry]').first.click()
         p.wait_for_function("st.state.events.at(-1).status==='error'")
         self.assertEqual(requests[0],requests[1])
@@ -1380,8 +1386,100 @@ class Browser(unittest.TestCase):
             self.assertEqual(saved['page'],9)
             self.assertAlmostEqual(saved['fraction'],.53,delta=.015)
             if width==1100:
+                p.locator('#readMore summary').click()
                 p.locator('#transBtn').click()
                 p.evaluate('st.flush()')
+
+    def test_library_return(self):
+        p = self.page
+        expect(p.locator('#libSearch')).to_be_visible()
+        p.evaluate("""async () => {
+            const {newPaper} = await import('/src/state/schema.js')
+            st.state.papers = Array.from({length: 32}, (_,i) =>
+                newPaper({id:'desk-'+i, title:'Desk study '+i, category:'医学影像',
+                          status:'reading',tags:['trial'], excerptText:'A short text.'}))
+            st.save()
+            await st.flush()
+        }""")
+        p.reload()
+        p.locator('#libSearch').wait_for()
+        p.keyboard.press('/')
+        expect(p.locator('#libSearch')).to_be_focused()
+        p.keyboard.type('trial')
+        p.select_option('#libCategory', '医学影像')
+        p.select_option('#libStatus', 'reading')
+        expect(p.locator('.library-entry')).to_have_count(32)
+        p.locator('[data-open="desk-21"]').scroll_into_view_if_needed()
+        top = p.locator('#view').evaluate('el => el.scrollTop')
+        self.assertGreater(top, 0)
+        p.locator('#view [data-open="desk-21"]').click()
+        expect(p.locator('#article')).to_contain_text('A short text.')
+        p.reload()
+        p.locator('[aria-label="回到论文库"]').click()
+        expect(p.locator('#libSearch')).to_have_value('trial')
+        expect(p.locator('#libCategory')).to_have_value('医学影像')
+        expect(p.locator('#libStatus')).to_have_value('reading')
+        self.assertAlmostEqual(p.locator('#view').evaluate('el=>el.scrollTop'), top, delta=2)
+        p.locator('[data-clear]').click()
+        expect(p.locator('.resume')).to_contain_text('Desk study 21')
+        p.locator('.resume').click()
+        expect(p.locator('#rTitle')).to_contain_text('Desk study 21')
+
+    def test_reading_tools(self):
+        p = self.page
+        self.upload(p, pdf())
+        expect(p.locator('#prevPage')).to_be_disabled()
+        p.locator('#nextPage').click()
+        expect(p.locator('#pageInput')).to_have_value('2')
+        p.locator('#prevPage').click()
+        expect(p.locator('#pageInput')).to_have_value('1')
+        p.locator('#pageInput').fill('1.5')
+        p.locator('#pageInput').press('Enter')
+        expect(p.locator('#pageInput')).to_have_value('1')
+        initial = p.locator('#zoomLabel').inner_text()
+        p.locator('[data-zoom="1"]').click()
+        expect(p.locator('#zoomLabel')).not_to_have_text(initial)
+        p.locator('#zoomLabel').click()
+        expect(p.locator('#zoomLabel')).to_have_text(initial)
+        p.locator('#focusBtn').click()
+        expect(p.locator('#assistant')).to_be_hidden()
+        p.keyboard.press('Escape')
+        expect(p.locator('#assistant')).to_be_visible()
+        p.locator('#assistantRail').click()
+        expect(p.locator('#assistant')).to_be_hidden()
+        p.keyboard.press('/')
+        expect(p.locator('#askBox')).to_be_focused()
+        p.locator('[data-tab="notes"]').click()
+        expect(p.locator('#askBox')).to_be_hidden()
+
+    def test_narrow_notes(self):
+        p = self.page
+        self.upload(p, pdf())
+        line = p.locator('.pdf-page[data-page="1"] .textLayer span').filter(has_text='Unique1 line 1 in column 40.')
+        box = line.bounding_box()
+        y = box['y'] + box['height']/2
+        p.mouse.move(box['x']+1, y)
+        p.mouse.down()
+        p.mouse.move(box['x']+box['width']-1, y, steps=12)
+        p.mouse.up()
+        p.locator('#selToolbar [data-act=note]').click()
+        p.locator('#noteText').fill('看这里')
+        p.locator('#noteText').press('Control+Enter')
+        expect(p.locator('#toasts')).to_contain_text('笔记已存本机')
+        for w in (720, 390, 320):
+            p.set_viewport_size(dict(width=w, height=740))
+            expect(p.locator('#assistant')).to_be_hidden()
+            self.assertTrue(p.locator('.reader-bar').evaluate('el => el.scrollWidth <= el.clientWidth'))
+            p.locator('#nextPage').click()
+            expect(p.locator('#pageInput')).to_have_value('2')
+            p.locator('#assistantRail').click()
+            expect(p.locator('.note-card')).to_contain_text('看这里')
+            expect(p.locator('#askBox')).to_be_hidden()
+            p.locator('[data-jump-note]').click()
+            expect(p.locator('#assistant')).to_be_hidden()
+            expect(p.locator('#pageInput')).to_have_value('1')
+            expect(p.locator('.region-flash').first).to_be_visible()
+            expect(p.locator('.region-flash')).to_have_count(0)
 
     def test_position(self):
         p=self.page

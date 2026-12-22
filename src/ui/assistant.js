@@ -1,3 +1,4 @@
+import { icon } from './icons.js';
 // Assistant panel: discussion thread, notes and knowledge for the current paper.
 import { store } from '../state/store.js';
 import { newEvent, ACTION_NAMES, FEEDBACK } from '../state/schema.js';
@@ -20,7 +21,8 @@ const AI_ACTIONS = ['translate', 'explain', 'summarize', 'ask'];
 
 export function mountAssistant(root, ctx) {
   const state = {
-    tab: 'thread',
+    tab: 'notes',
+    showHighlights: true,
     askContext: null,
     askScope: 'page',
     parent: null,
@@ -34,10 +36,10 @@ export function mountAssistant(root, ctx) {
   function shell() {
     render(root, html`
       <div class="assistant-tabs">
-        <button data-tab="thread" class="active">讨论 <em id="cntThread"></em></button>
         <button data-tab="notes">笔记 <em id="cntNotes"></em></button>
+        <button data-tab="thread">讨论 <em id="cntThread"></em></button>
         <button data-tab="knowledge">知识 <em id="cntK"></em></button>
-        <button class="icon-btn" data-close title="收起助手" aria-label="收起助手">×</button>
+        <button class="icon-btn" data-close title="收起侧栏" aria-label="收起侧栏">${icon('close')}</button>
       </div>
       <div class="assistant-body" id="assistantBody"></div>
       <div class="assistant-foot">
@@ -79,14 +81,19 @@ export function mountAssistant(root, ctx) {
 
   function setTab(tab) {
     state.tab = tab;
-    $$('[data-tab]', root).forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+    $('.assistant-foot', root).hidden = tab !== 'thread';
+    $$('[data-tab]', root).forEach(b => {
+      b.classList.toggle('active', b.dataset.tab === tab);
+      b.setAttribute('aria-pressed', String(b.dataset.tab === tab));
+    });
+    $('#assistantRail span').textContent = tab === 'notes' ? '笔记' : tab === 'thread' ? '讨论' : '知识';
     refresh();
   }
 
   function counts() {
     const id = paper().id;
     $('#cntThread', root).textContent = store.state.events.filter(e => e.paperId === id && AI_ACTIONS.includes(e.action)).length || '';
-    $('#cntNotes', root).textContent = store.state.notes.filter(n => n.paperId === id && !(n.type === 'highlight' && !n.text)).length || '';
+    $('#cntNotes', root).textContent = store.state.notes.filter(n => n.paperId === id).length || '';
     $('#cntK', root).textContent = store.state.knowledge.filter(k => k.paperId === id).length || '';
   }
 
@@ -184,17 +191,30 @@ export function mountAssistant(root, ctx) {
     const highlights = all.filter(n => n.type === 'highlight' && !n.text);
     const notes = state.showHighlights ? all : all.filter(n => !(n.type === 'highlight' && !n.text));
     const label = { highlight: '高亮', comment: '笔记', question: '疑问' };
-    const header = html`<div class="row-between" style="margin-bottom:8px"><span class="small muted">${notes.length} 条笔记与疑问</span><label class="checkbox small"><input type="checkbox" data-show-hl ${state.showHighlights ? 'checked' : ''}> 显示高亮（${highlights.length}）</label></div>`;
-    if (!notes.length) { render(body, html`${header}<div class="empty" style="margin-top:8px">${all.length ? '只有高亮，还没有写过笔记。选中原文按 B 记笔记。' : '还没有笔记。选中原文后按 B 记笔记，H 高亮。'}</div>`); return; }
+    const header = html`<div class="notes-head row-between"><span>${all.length - highlights.length} 条笔记与疑问</span><label class="checkbox"><input type="checkbox" data-show-hl ${state.showHighlights ? 'checked' : ''}> 显示高亮 (${highlights.length})</label></div>`;
+    const guide = html`<div class="notes-guide">选中原文后按 <kbd>H</kbd> 高亮，按 <kbd>B</kbd> 写笔记</div>`;
+    if (!notes.length) {
+      render(body, html`${header}<div class="notes-empty">${icon('note', 26)}${all.length ? '尚未写笔记，可勾选上方的高亮查看标记' : '选中原文就可以在旁边写下想法'}</div>${guide}`);
+      return;
+    }
     render(body, html`${header}${notes.map(n => {
       const cm = highlightColorMeta(n.color);
-      return html`<div class="note-card" data-note="${n.id}">
-        <div class="row-between"><span><span class="badge ${n.type === 'question' ? 'badge-warn' : n.type === 'comment' ? 'badge-accent' : ''}"><i class="hl-swatch ${cm.id}"></i>${label[n.type]} · ${cm.short}${n.type === 'question' && n.resolved ? ' · 已解决' : ''}</span> <span class="small muted">${anchorLabel(n.anchor)} · ${relTime(n.at)}</span></span><span class="row"><button class="icon-btn" data-edit-note="${n.id}" title="编辑" aria-label="编辑">✎</button><button class="icon-btn" data-del-note="${n.id}" title="删除" aria-label="删除">×</button></span></div>
-        ${n.quote ? html`<div class="quote">${dehyphenate(n.quote).slice(0, 300)}</div>` : ''}
-        ${n.text ? html`<div>${n.text}</div>` : ''}
-        <div class="row"><button class="btn btn-sm btn-ghost" data-jump-note="${n.id}">回到原文</button>${n.type === 'question' && !n.resolved ? html`<button class="btn btn-sm btn-ghost" data-resolve="${n.id}">标为已解决</button>` : ''}</div>
-      </div>`;
-    })}`);
+      return html`<article class="note-card" data-note="${n.id}">
+        <header>
+          <i class="hl-swatch ${cm.id}" title="${cm.label}"></i>
+          <strong>${label[n.type]}${n.type === 'question' && n.resolved ? ' · 已解决' : ''}</strong>
+          <small>${relTime(n.at)}</small>
+          <button class="icon-btn" data-edit-note="${n.id}" title="编辑" aria-label="编辑">${icon('pen', 16)}</button>
+          <button class="icon-btn" data-del-note="${n.id}" title="删除" aria-label="删除">${icon('trash', 16)}</button>
+        </header>
+        ${n.quote ? html`<blockquote>${dehyphenate(n.quote).slice(0, 300)}</blockquote>` : ''}
+        ${n.text ? html`<p>${n.text}</p>` : ''}
+        <footer>
+          <button class="btn btn-ghost" data-jump-note="${n.id}">${icon('bookmark', 14)}${anchorLabel(n.anchor)} · 回到原文</button>
+          ${n.type === 'question' && !n.resolved ? html`<button class="btn btn-sm btn-ghost" data-resolve="${n.id}">标为已解决</button>` : ''}
+        </footer>
+      </article>`;
+    })}${guide}`);
   }
 
   function renderKnowledge(body) {
@@ -357,6 +377,7 @@ export function mountAssistant(root, ctx) {
   }
 
   function attachImage(im) {
+    setTab('thread');
     state.image = im; state.parent = null; state.askContext = null;
     if (ctx.onToggle) ctx.onToggle(true);
     updateAskCtx();
@@ -487,13 +508,14 @@ export function mountAssistant(root, ctx) {
   }
 
   function focusAsk(sel) {
+    setTab('thread');
     state.askContext = sel; state.parent = null; updateAskCtx();
     $('#askBox', root).focus();
   }
 
   shell();
   updateAskCtx();
-  refresh();
+  setTab(state.tab);
 
   return {
     runAction,

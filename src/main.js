@@ -44,7 +44,7 @@ async function route() {
     container.innerHTML = '<div class="page"><div class="danger-banner">页面渲染出错：' + (err && err.message ? String(err.message).replace(/</g, '&lt;') : '未知错误') + '</div></div>';
   }
   updateSidebar(name, params);
-  if (name !== 'read') container.scrollTop = 0;
+  if (name !== 'read' && name !== 'library') container.scrollTop = 0;
 }
 
 async function boot() {
@@ -77,7 +77,7 @@ async function boot() {
   if (store.loadInfo.migratedFromV1) toast('已从旧版本迁移你的论文、笔记和记录。旧数据保留未动。', { type: 'ok', sticky: true });
   if (store.loadInfo.migratedToDropbox) toast('已将浏览器中的论文与阅读记录迁移到本地目录。', { type: 'ok', sticky: true });
   if (store.loadInfo.corrupt) toast('本机缓存无法读取，请检查论文和笔记是否完整。', { type: 'error' });
-  if (!location.hash) history.replaceState(null, '', '#/home');
+  if (!location.hash) history.replaceState(null, '', '#/library');
   window.addEventListener('hashchange', route);
   await route();
 }

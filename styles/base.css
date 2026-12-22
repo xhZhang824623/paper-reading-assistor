@@ -1,16 +1,16 @@
 /* Design tokens and base typography */
 :root {
-  --bg: #f4f6f7;
+  --bg: #f6f8f7;
   --surface: #ffffff;
-  --surface-2: #eef2f4;
-  --ink: #1e2a30;
-  --ink-2: #42525a;
-  --muted: #5d6d76;
-  --line: #d9e1e6;
-  --line-2: #c5d0d6;
-  --accent: #1d6b75;
+  --surface-2: #eef2f0;
+  --ink: #1b2927;
+  --ink-2: #425451;
+  --muted: #61716e;
+  --line: #e0e6e3;
+  --line-2: #cdd7d3;
+  --accent: #116751;
   --accent-ink: #ffffff;
-  --accent-soft: #dcecef;
+  --accent-soft: #e1f2eb;
   --warn: #a8551c;
   --warn-soft: #fbeadb;
   --danger: #b03a3a;
@@ -20,15 +20,15 @@
   --hl: #fff0a3;
   --hl-strong: #ffe066;
   --hl-comment: #d7e8fb;
-  --selection: #cfe4ea;
-  --sidebar-w: 224px;
-  --sidebar-rail: 56px;
+  --selection: #badfd1;
+  --sidebar-w: 232px;
+  --sidebar-rail: 60px;
   --assistant-w: 440px;
   --radius: 10px;
-  --radius-s: 6px;
+  --radius-s: 8px;
   --shadow: 0 6px 24px rgba(20, 40, 50, .10);
-  --font-ui: system-ui, -apple-system, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
-  --font-article: Georgia, "Songti SC", "Noto Serif SC", "Times New Roman", serif;
+  --font-ui: Inter, -apple-system, "Segoe UI", "Liberation Sans", "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --font-article: Georgia, "Liberation Serif", "Noto Serif CJK SC", "Songti SC", "Noto Serif SC", "Times New Roman", serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --article-size: 17px;
 }
@@ -45,17 +45,17 @@ body[data-theme="warm"] {
 }
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg: #10161d;
-  --surface: #19222c;
-  --surface-2: #222f3b;
+  --bg: #141b20;
+  --surface: #1c252b;
+  --surface-2: #253137;
   --ink: #e4ebf1;
   --ink-2: #c5d2de;
   --muted: #a2b2c2;
   --line: #314150;
   --line-2: #495d70;
-  --accent: #79d5ce;
+  --accent: #85dfbe;
   --accent-ink: #0c302f;
-  --accent-soft: #1d4046;
+  --accent-soft: #1f443e;
   --warn: #ffc28c;
   --warn-soft: #493426;
   --danger: #ff9d9c;
@@ -103,3 +103,11 @@ small, .small { font-size: 12px; }
 ::selection { background: var(--selection); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 [hidden] { display: none !important; }
+
+.glyph { display: inline-block; vertical-align: middle; pointer-events: none; flex: none; }
+.icon-btn { flex: none; }
+button, .btn, summary, select { touch-action: manipulation; }
+button:disabled { cursor: default; opacity: .42; }
+button, a, summary { transition: background-color .14s, color .14s, border-color .14s; }
+::selection { color: var(--ink); }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }

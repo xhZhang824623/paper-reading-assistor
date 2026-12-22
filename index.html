@@ -10,6 +10,7 @@
 <link rel="stylesheet" href="styles/layout.css">
 <link rel="stylesheet" href="styles/components.css">
 <link rel="stylesheet" href="styles/reader.css">
+<link rel="stylesheet" href="styles/desk.css">
 </head>
 <body>
 <div class="app">
@@ -28,6 +29,7 @@
       <div id="recentPapers"></div>
     </div>
     <div class="side-bottom">
+      <button class="btn btn-ghost" id="themeBtn"></button>
       <button class="btn btn-primary" id="importBtn"><span class="icon">＋</span><span>导入 PDF</span></button>
       <a href="#/settings" data-route="settings"><span class="icon">⚙</span><span>设置</span></a>
       <div id="saveStatus"></div>
@@ -37,18 +39,18 @@
 </div>
 <input type="file" id="fileInput" accept="application/pdf,.pdf" multiple hidden>
 <div id="selToolbar" hidden>
+  <button data-act="highlight">高亮<kbd>H</kbd></button>
+  <span id="highlightColors" role="group" aria-label="按颜色高亮"></span>
+  <button data-act="note">写笔记<kbd>B</kbd></button>
+  <span class="sep"></span>
   <button data-act="translate">翻译<kbd>T</kbd></button>
   <button data-act="explain">解释<kbd>E</kbd></button>
   <button data-act="ask">提问<kbd>Q</kbd></button>
-  <span class="sep"></span>
-  <button data-act="highlight">高亮<kbd>H</kbd></button>
-  <span id="highlightColors" role="group" aria-label="按颜色高亮"></span>
-  <button data-act="note">笔记<kbd>B</kbd></button>
   <button data-act="english">存表达</button>
 </div>
 <div id="popover" hidden></div>
 <dialog id="modal"></dialog>
-<div id="toasts"></div>
+<div id="toasts" aria-live="polite"></div>
 <div id="dropOverlay" hidden>松开以导入 PDF</div>
 <script type="module" src="src/main.js"></script>
 </body>

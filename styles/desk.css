@@ -1,0 +1,82 @@
+/* Library */
+.route-library main { background: var(--surface); }
+.library { max-width: 1136px; padding-top: 6px; }
+.library .page-head, .library .page-actions { align-items: center; }
+.library h1 { font-size: 26px; font-weight: 700; }
+.library h1 small { color: var(--muted); font-size: 14px; font-weight: 400; margin-left: 6px; }
+.library .btn-primary { min-height: 38px; padding-inline: 16px; }
+.library .icon-btn { width: 34px; height: 34px; }
+.library .lib-toolbar { margin: 0 0 22px; gap: 10px; }
+.library .lib-toolbar select { height: 40px; font-size: 13px; cursor: pointer; padding-right: 5px; }
+.library .seg { border-radius: 8px; }
+.library .seg button { height: 38px; }
+.library .seg button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); }
+.library .seg button:hover { color: var(--accent); }
+.lib-query { flex: 1; min-width: 190px; position: relative; color: var(--muted); }
+.lib-query .glyph, .lib-query kbd { position: absolute; top: 50%; transform: translateY(-50%); }
+.lib-query .glyph { left: 14px; }
+.lib-query kbd { right: 12px; }
+.lib-query kbd, .notes-guide kbd { padding: 1px 5px; background: var(--surface); border: 1px solid var(--line-2); border-radius: 4px; font: 12px var(--font-mono); }
+.lib-query:focus-within kbd, .lib-query:has(input:not(:placeholder-shown)) kbd { display: none; }
+.library #libSearch { padding: 0 14px 0 42px; height: 40px; min-width: 0; background: var(--bg); }
+#libSearch::placeholder { color: var(--muted); }
+.resume { display: flex; justify-content: space-between; align-items: center; gap: 22px; background: linear-gradient(115deg, var(--accent-soft), color-mix(in srgb, var(--accent-soft) 48%, var(--surface))); padding: 20px 24px; margin-bottom: 10px; border-radius: 12px; color: var(--ink); }
+.resume:hover { text-decoration: none; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent); }
+.resume-copy { display: grid; gap: 5px; font-size: 13px; color: var(--ink-2); min-width: 0; }
+.resume-copy strong { font: 600 23px/1.26 var(--font-article); color: var(--ink); overflow-wrap: anywhere; }
+.resume-label { display: flex; align-items: center; gap: 6px; color: var(--accent); font-weight: 600; }
+.library-entry { display: grid; align-items: center; gap: 16px; grid-template-columns: minmax(0,1fr) minmax(110px,15%) 86px 112px; padding: 20px 8px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.library-entry:hover, .library-entry:focus-within { background: var(--bg); }
+.entry-info h3 { font: 600 19px/1.3 var(--font-article); }
+.entry-info a { color: var(--ink); }
+.entry-info a:hover { color: var(--accent); }
+.entry-meta, .entry-summary, .entry-topic { color: var(--muted); font-size: 13px; margin-top: 6px; }
+.entry-meta a { color: var(--accent); }
+.entry-summary summary { cursor: pointer; }
+.entry-summary p { white-space: pre-wrap; margin-block: 6px; line-height: 1.75; }
+.entry-topic { margin: 0; color: var(--ink-2); }
+.entry-topic span::before { display: inline-block; content: ""; width: 7px; height: 7px; background: var(--muted); border-radius: 50%; margin: 0 7px 1px 0; }
+.entry-topic [data-topic="医学影像"]::before { background: #368bb5; }
+.entry-topic [data-topic="手术机器人"]::before { background: #d08041; }
+.entry-topic [data-topic="计算机视觉"]::before { background: #8271c4; }
+.entry-topic small { display: block; margin-top: 4px; color: var(--muted); }
+.entry-actions { display: flex; align-items: center; justify-content: flex-end; }
+.entry-actions .btn { color: var(--accent); font-size: 13px; gap: 3px; padding: 9px; }
+.library-entry .status-select { cursor: pointer; background: var(--surface-2); border-color: transparent; padding: 6px 5px 6px 9px; font-size: 13px; width: 86px; color: var(--ink-2); }
+.status-select[data-state=reading] { background: var(--accent-soft); color: var(--accent); }
+.library-entry .status-select:hover { border-color: var(--line-2); }
+.entries.cards { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(308px,100%),1fr)); margin-top: 22px; }
+.cards .library-entry { grid-template-columns: auto 1fr; grid-template-rows: 1fr auto auto; border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+.cards .entry-info, .cards .entry-topic { grid-column: 1/-1; align-self: start; }
+@media (max-width: 1110px) {
+  .list .library-entry { grid-template-columns: 1fr 86px 112px; gap: 10px; }
+  .list .entry-topic { grid-column: 1/-1; grid-row: 2; display: flex; gap: 10px; align-items: baseline; }
+  .list .entry-topic small { margin-top: 0; }
+}
+@media (max-width: 810px) {
+  .library .lib-query { flex: 100%; }
+  .library .seg { margin-left: auto; }
+  .library .lib-toolbar { gap: 6px; }
+  .list .library-entry { grid-template-columns: 1fr auto auto; }
+  .list .entry-info { grid-column: 1/-1; }
+  .list .entry-topic { grid-column: 1; flex-wrap: wrap; gap: 2px 8px; }
+  .entry-info h3 { font-size: 18px; }
+  .resume { padding: 16px; gap: 14px; }
+  .resume-copy strong { font-size: 20px; }
+}
+@media (max-width: 540px) {
+  .library .page-head { gap: 4px; margin-bottom: 14px; }
+  .library h1 { font-size: 22px; }
+  .library h1 small { font-size: 12px; margin: 0; }
+  .library .btn-primary { padding-inline: 9px; }
+  .library .page-actions { gap: 2px; }
+  .library .lib-toolbar select { padding-inline: 4px 0; max-width: 105px; }
+  .library .lib-toolbar [data-clear] { order: 2; padding: 5px; font-size: 12px; }
+  .library .seg button { padding-inline: 7px; }
+  .resume { flex-direction: column; align-items: start; gap: 10px; }
+  .resume-copy { max-width: 100%; }
+  .resume .btn { min-height: 30px; font-size: 13px; }
+  .list .library-entry { padding-inline: 0; gap: 8px 4px; }
+  .list .entry-topic { flex-direction: column; }
+  .entry-actions .btn { padding-inline: 5px; }
+}

@@ -1,3 +1,4 @@
+import { icon } from './icons.js';
 // Reader: PDF or text view on the left, assistant on the right, selection toolbar and popovers.
 import { store, paperById } from '../state/store.js';
 import { isSingleWordTerm } from '../domain/knowledge.js';
@@ -23,6 +24,7 @@ import { isShortPhrase } from '../ai/prompts.js';
 import { newEvent as mkEvent } from '../state/schema.js';
 
 let R = null;
+const narrow = matchMedia('(max-width: 960px)');
 
 const notesFor = id => store.state.notes.filter(n => n.paperId === id);
 const textOf = paper => paper.excerptText || (paper.demo ? DEMO_TEXT : '');
@@ -40,21 +42,46 @@ export async function show(container, { id }) {
   // PDF papers always open the PDF; the text view is only for papers that have no PDF (pasted text).
   R = { paper, container, view: paper.demo ? 'text' : paper.hasPdf ? 'pdf' : 'text', pdf: null, sel: null, focus: false, off: [], assistant: null, text: '', paras: [], textSource: 'none', pageParas: {}, history: [], tr: { map: {}, meta: null, running: null, loaded: false } };
 
+  R.drawerOpen = false;
+  R.position = paper.readerPos || (paper.readerPos = {});
   render(container, html`<div class="reader">
     <div class="reader-bar">
-      <a class="icon-btn" href="#/library" title="回到论文库" aria-label="回到论文库">←</a>
-      <div class="title" id="rTitle" title="点击编辑论文信息">${paper.title}<small>${PAPER_STATUS[paper.status]}${paper.demo ? ' · 教学示例' : ''}${paper.noAI ? ' · 不发 AI' : ''}</small></div>
-      <button id="backBtn" class="btn btn-sm" hidden></button>
-      <div id="pdfTools" hidden>
-        <button class="btn btn-sm btn-ghost" id="outlineBtn" aria-controls="outlinePanel" aria-expanded="false">目录</button>
-        <button class="btn btn-sm btn-ghost" id="searchBtn" aria-controls="searchPanel" aria-expanded="false" title="搜索全文 (Ctrl / ⌘ + F)">搜索</button>
-        <button class="btn btn-sm btn-ghost" id="nightBtn" aria-pressed="false" title="PDF 夜间反色护眼">☾ 夜间</button>
+      <div class="reader-name">
+        <a class="btn btn-ghost" href="#/library" title="回到论文库" aria-label="回到论文库">${icon('back', 19)}<span>论文库</span></a>
+        <button class="title" id="rTitle" title="${paper.title} · 编辑论文信息">${paper.title}<small>${PAPER_STATUS[paper.status]}${paper.demo ? ' · 教学示例' : ''}${paper.noAI ? ' · 不发 AI' : ''}</small></button>
+        <button id="backBtn" class="btn btn-sm" hidden></button>
       </div>
-      <div class="pager" id="pager" hidden><button class="icon-btn" data-zoom="-1" title="缩小">−</button><button class="btn btn-sm btn-ghost" data-zoom="auto" title="适应宽度" id="zoomLabel">自动</button><button class="icon-btn" data-zoom="1" title="放大">+</button><span style="width:8px"></span><input id="pageInput" value="1" aria-label="页码"> / <span id="pageTotal">?</span></div>
-      <button class="btn btn-sm" id="regionBtn" title="框选图、表或公式，截图发给模型（快捷键 I）" aria-pressed="false">截图提问</button>
-      ${paper.demo ? '' : html`<span class="row trans-ctl"><button class="btn btn-sm" id="transBtn" title="把全文逐段翻译成中文，和原文逐页对照显示。译文保存在本机，下次直接显示，不会重复翻译">全文翻译</button><button class="btn btn-sm" id="transStop" hidden>停止</button><button class="icon-btn" id="transMenu" hidden title="译文选项" aria-label="译文选项">⋯</button></span>`}
-      <button class="btn btn-sm" id="focusBtn" title="专注模式（F）">专注</button>
-      <button class="btn btn-sm btn-primary" id="endBtn">结束本次阅读</button>
+      <div class="page-controls">
+        <div id="pdfTools" hidden>
+          <button class="icon-btn" id="outlineBtn" aria-controls="outlinePanel" aria-expanded="false" title="目录" aria-label="目录">${icon('list')}</button>
+          <button class="icon-btn" id="searchBtn" aria-controls="searchPanel" aria-expanded="false" title="搜索全文 (Ctrl / ⌘ + F)" aria-label="搜索全文">${icon('search')}</button>
+        </div>
+        <div class="pager" id="pager" hidden>
+          <button class="icon-btn" id="prevPage" aria-label="上一页" title="上一页">${icon('prev')}</button>
+          <input id="pageInput" inputmode="numeric" autocomplete="off" value="1" aria-label="页码">
+          <span>/</span><span id="pageTotal">?</span>
+          <button class="icon-btn" id="nextPage" aria-label="下一页" title="下一页">${icon('next')}</button>
+          <span class="tool-rule"></span>
+          <button class="icon-btn" data-zoom="-1" title="缩小" aria-label="缩小">${icon('minus')}</button>
+          <button class="btn btn-ghost" data-zoom="auto" title="恢复自动缩放" id="zoomLabel">自动</button>
+          <button class="icon-btn" data-zoom="1" title="放大" aria-label="放大">${icon('plus')}</button>
+          <button class="icon-btn" data-zoom="fit" title="适应宽度" aria-label="适应宽度">${icon('fit')}</button>
+        </div>
+      </div>
+      <div class="reader-actions">
+        <button class="icon-btn" id="nightBtn" aria-pressed="false" title="PDF 夜间反色" aria-label="PDF 夜间反色" hidden>${icon('moon')}</button>
+        <button class="icon-btn" id="focusBtn" title="专注模式（F）" aria-label="专注模式" aria-pressed="false">${icon('focus')}</button>
+        <button id="assistantRail" class="btn btn-ghost" aria-controls="assistant" title="笔记、讨论与知识">${icon('panel')}<span>笔记</span></button>
+        <details class="menu-wrap" id="readMore">
+          <summary class="icon-btn" title="更多阅读工具" aria-label="更多阅读工具">${icon('more', 20)}</summary>
+          <div class="menu">
+            <button id="regionBtn" title="框选图、表或公式，截图发给模型（快捷键 I）" aria-pressed="false">截图提问</button>
+            ${paper.demo ? '' : html`<span class="row trans-ctl"><button id="transBtn" title="翻译全文，逐页对照，译文保存在本机">全文翻译</button><button id="transStop" hidden>停止</button><button id="transMenu" hidden>译文选项</button></span>`}
+            <button id="editMeta">编辑论文信息</button>
+            <button id="endBtn">结束阅读并复盘</button>
+          </div>
+        </details>
+      </div>
     </div>
     <div class="reader-body">
       <div class="doc" id="doc"></div>
@@ -71,7 +98,7 @@ export async function show(container, { id }) {
       </div>
       <div class="reader-divider" id="divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="调整助手宽度"></div>
       <aside class="assistant" id="assistant"></aside>
-      <button class="assistant-rail" id="assistantRail" title="展开助手">助手</button>
+      <button id="drawerShade" aria-label="收起侧栏" tabindex="-1"></button>
     </div>
   </div>`);
 
@@ -99,7 +126,7 @@ export async function show(container, { id }) {
       }
       return out;
     },
-    onToggle: visible => { s.layout.assistantVisible = visible; store.save(); applyLayout(); },
+    onToggle: toggleAssistant,
     onJump: jumpTo,
     onEditNote: n => noteEditor(n),
     onNotesChanged: refreshMarks,
@@ -124,12 +151,26 @@ export async function destroy() {
   R = null;
 }
 
+function toggleAssistant(visible) {
+  if (visible) { R.focus = false; setPanel(); }
+  if (narrow.matches) R.drawerOpen = visible;
+  else if (store.state.layout.assistantVisible !== visible) {
+    store.state.layout.assistantVisible = visible;
+    store.save();
+  }
+  applyLayout();
+}
+
 function applyLayout() {
   const l = store.state.layout;
   document.documentElement.style.setProperty('--assistant-w', Math.max(320, Math.min(760, l.assistantWidth || 440)) + 'px');
-  document.body.classList.toggle('assistant-hidden', l.assistantVisible === false);
+  const open = !R.focus && (narrow.matches ? R.drawerOpen : l.assistantVisible !== false);
+  document.body.classList.toggle('assistant-hidden', !open);
+  $('#assistantRail').setAttribute('aria-expanded', String(open));
   document.body.classList.toggle('reader-focus', !!(R && R.focus));
-  const f = $('#focusBtn'); if (f) f.textContent = R && R.focus ? '退出专注' : '专注';
+  const f = $('#focusBtn');
+  f.title = R.focus ? '退出专注（F）' : '专注模式（F）';
+  f.setAttribute('aria-pressed', String(R.focus));
 }
 
 async function getCurrentPageContext(page) {
@@ -171,10 +212,12 @@ async function showDoc() {
       pager.hidden = true;
       return;
     }
-    pager.hidden = false;
-    const pos = paper.readerPos || {};
+    const pos = R.position;
     R.restoring = true;
-    R.pdf = new PdfView(doc, { onPageChange: n => { $('#pageInput').value = n; R.assistant.updateContext(); savePosition(); } });
+    R.pdf = new PdfView(doc, {
+      onPageChange: () => { updatePager(); R.assistant.updateContext(); savePosition(); },
+      onScale: updateZoomLabel,
+    });
     const pdf = R.pdf;
     try {
       await pdf.load(blob, { zoom: pos.zoom || 'auto', page: pos.page || 1, fraction: pos.fraction });
@@ -185,11 +228,8 @@ async function showDoc() {
       return;
     }
     if (R?.pdf !== pdf) return;
-    $('#pdfTools').hidden = false;
-    setNightMode(!!store.state.settings.pdfNight);
+    setNightMode(store.state.settings.pdfNight ?? (store.state.settings.theme === 'dark'));
     R.assistant.updateContext();
-    $('#pageTotal').textContent = R.pdf.pageCount;
-    $('#pageInput').value = pos.page || 1;
     updateZoomLabel();
     R.pdf.setHighlights(notesFor(paper.id));
     refreshMarkers();
@@ -207,7 +247,13 @@ async function showDoc() {
       } catch (error) { console.warn('译文排版失败', error); }
     }
     if (R?.pdf !== pdf) return;
+    // Only expose page controls once the final layout can accept navigation.
+    pager.hidden = false;
+    $('#pdfTools').hidden = false;
+    $('#nightBtn').hidden = false;
+    $('#pageTotal').textContent = pdf.pageCount;
     pdf.restorePosition(pos.page || 1, pos.fraction);
+    updatePager();
     R.restoring = false;
   } else {
     doc.className = 'doc text-mode';
@@ -216,14 +262,25 @@ async function showDoc() {
     if (!R || R.paper !== paper || R.view !== 'text') return;
     renderText();
     updateTransBar();
-    const pos = paper.readerPos || {};
+    const pos = R.position;
     if (pos.textScroll) doc.scrollTop = pos.textScroll;
   }
 }
 
+function updatePager() {
+  const pdf = R.pdf;
+  $('#pageInput').value = pdf.current;
+  $('#prevPage').disabled = pdf.current <= 1;
+  $('#nextPage').disabled = pdf.current >= pdf.pageCount;
+}
+
 function updateZoomLabel() {
   const el = $('#zoomLabel');
-  if (el && R.pdf) el.textContent = R.pdf.zoom === 'auto' ? '自动' : Math.round(R.pdf.scale * 100) + '%';
+  if (el && R?.pdf) {
+    el.textContent = Math.round(R.pdf.scale * 100) + '%';
+    el.setAttribute('aria-pressed', String(R.pdf.zoom === 'auto'));
+    $('[data-zoom="fit"]').setAttribute('aria-pressed', String(R.pdf.zoom === 'fit'));
+  }
 }
 
 // The text view (papers without a PDF) shows the pasted text. Translations are keyed by paragraph
@@ -702,7 +759,7 @@ async function act(action, color = 'yellow') {
 }
 
 function ensureAssistant() {
-  if (store.state.layout.assistantVisible === false) { store.state.layout.assistantVisible = true; store.save(); applyLayout(); }
+  toggleAssistant(true);
 }
 
 function addNote(type, sel, text, color = 'yellow') {
@@ -804,12 +861,12 @@ function notePopover(sel) {
   const pop = $('#popover');
   render(pop, html`<div class="pop-head"><span class="badge badge-accent">笔记</span><span class="truncate">${sel.quote.slice(0, 80)}</span><button class="icon-btn" data-close aria-label="关闭">×</button></div>
     <textarea id="noteText" placeholder="我的理解、疑问，或和我的研究的关系…"></textarea>
-    <div class="pop-actions"><label class="checkbox"><input type="radio" name="ntype" value="comment" checked> 笔记</label><label class="checkbox"><input type="radio" name="ntype" value="question"> 疑问（会进入待解决）</label><span style="flex:1"></span><button class="btn btn-sm btn-primary" data-save>保存</button></div>`);
+    <div class="pop-actions"><label class="checkbox"><input type="radio" name="ntype" value="comment" checked> 笔记</label><label class="checkbox"><input type="radio" name="ntype" value="question"> 疑问</label><span style="flex:1"></span><button class="btn btn-sm btn-primary" data-save>保存</button></div>`);
   placePopover(sel.bounding);
   const ta = $('#noteText'); ta.focus();
   const save = () => {
     const text = ta.value.trim();
-    if (!text) { ta.focus(); return; }
+    if (!text) { ta.focus(); toast('请先输入内容'); return; }
     const type = pop.querySelector('input[name=ntype]:checked').value;
     const saved = addNote(type, sel, text);
     if (!saved) return;
@@ -818,7 +875,7 @@ function notePopover(sel) {
     saved.durable.then(() => toast('笔记已存本机', { type: 'ok' })).catch(() => {});
   };
   pop.querySelector('[data-save]').onclick = save;
-  ta.onkeydown = e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); };
+  ta.onkeydown = e => { if (!e.isComposing && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save(); };
   pop.querySelector('[data-close]').onclick = hidePopover;
 }
 
@@ -832,7 +889,18 @@ function noteEditor(n, rect) {
   wireColorChoices(pop, n);
   placePopover(rect || { left: window.innerWidth / 2 - 220, top: 120, bottom: 120, width: 0 });
   const ta = $('#noteText'); ta.focus();
-  pop.querySelector('[data-save]').onclick = () => { n.text = ta.value.trim(); if (n.type === 'highlight' && n.text) n.type = 'comment'; store.save(); hidePopover(); refreshMarks(); };
+  pop.querySelector('[data-save]').onclick = () => {
+    const text = ta.value.trim();
+    if (!text && n.type !== 'highlight') { ta.focus(); toast('请先输入内容'); return; }
+    n.text = text;
+    if (n.type === 'highlight' && text) n.type = 'comment';
+    const saved = store.save();
+    if (!saved.ok) return;
+    hidePopover();
+    refreshMarks();
+    saved.durable.then(() => toast('笔记修改已存本机', { type: 'ok' })).catch(() => {});
+  };
+  ta.onkeydown = e => { if (!e.isComposing && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) pop.querySelector('[data-save]').click(); };
   pop.querySelector('[data-delete]').onclick = () => { store.state.notes = store.state.notes.filter(x => x.id !== n.id); store.save(); hidePopover(); refreshMarks(); toast('已删除'); };
   const res = pop.querySelector('[data-resolve]'); if (res) res.onclick = () => { n.resolved = true; store.save(); hidePopover(); refreshMarks(); };
   pop.querySelector('[data-close]').onclick = hidePopover;
@@ -855,13 +923,17 @@ function pasteModal() {
 function setNightMode(on) {
   document.body.dataset.theme = on ? 'dark' : store.state.settings.theme || 'light';
   $('#doc').classList.toggle('pdf-dark-page', on);
+  render($('#nightBtn'), icon(on ? 'sun' : 'moon'));
+  $('#nightBtn').title = on ? '切换为白纸' : 'PDF 夜间反色';
   $('#nightBtn').setAttribute('aria-pressed', String(on));
 }
 
 function updateBackButton() {
   const back = $('#backBtn'), prev = R.history.at(-1);
   back.hidden = !prev;
-  back.textContent = prev ? `↩ 回到第 ${prev.page} 页` : '';
+  back.title = prev ? `回到第 ${prev.page} 页` : '';
+  back.setAttribute('aria-label', back.title);
+  render(back, prev ? html`↩ <span>第 ${prev.page} 页</span>` : '');
 }
 
 function navigatePdf(page, { rect = null, yRatio = 0 } = {}) {
@@ -895,6 +967,7 @@ function setPanel(name = '') {
     R.search = null;
     R.pdf?.setSearchHits([]);
   }
+  if (name && R.drawerOpen) toggleAssistant(false);
   if (name === 'outline') openOutline();
   if (name === 'search') {
     const input = $('#searchInput');
@@ -1044,9 +1117,11 @@ async function previewReference(ref, rect) {
 
 function jumpTo(anchor, quote) {
   if (!anchor) { toast('这条记录没有原文位置'); return; }
+  if (narrow.matches) toggleAssistant(false);
   if (anchor.kind === 'pdf') {
     if (R.view !== 'pdf') { toast('这条位置在 PDF 里，这篇论文现在没有 PDF'); return; }
     navigatePdf(anchor.page, { rect: anchor.rects?.[0] });
+    for (const rect of anchor.rects?.slice(1) || []) flashRegion(anchor.page, rect);
     return;
   }
   if (anchor.kind === 'text') {
@@ -1162,11 +1237,14 @@ async function endReading() {
 }
 
 // ---------- position persistence ----------
-const savePosition = debounce(() => {
+const savePosition = debounce((leaving = false) => {
   if (!R || R.restoring) return;
+  // The store can reconcile a new object while a scroll is pending. Respect
+  // a different checkpoint on reload, but continue tracking ordinary scrolls.
+  if (leaving && R.position.page !== R.paper.readerPos?.page) return;
   const doc = $('#doc');
   if (!doc) return;
-  const pos = R.paper.readerPos || (R.paper.readerPos = {});
+  const pos = R.position = R.paper.readerPos || (R.paper.readerPos = {});
   if (R.view === 'pdf' && R.pdf) {
     const point = R.pdf.readingPoint();
     if (!point) return;
@@ -1183,6 +1261,17 @@ const savePosition = debounce(() => {
 // ---------- wiring ----------
 function wire() {
   const on = (target, type, fn, opts) => { target.addEventListener(type, fn, opts); R.off.push(() => target.removeEventListener(type, fn, opts)); };
+  on(narrow, 'change', () => { R.drawerOpen = false; applyLayout(); });
+  on(window, 'pagehide', () => savePosition.flush(true));
+  on(document, 'click', e => {
+    if (!e.target.closest('#readMore summary')) $('#readMore').open = false;
+  });
+  $('#drawerShade').onclick = () => toggleAssistant(false);
+  $('#editMeta').onclick = () => $('#rTitle').click();
+  for (const [act, glyph] of [['note', 'note'], ['highlight', 'highlight']]) {
+    const button = $('[data-act="' + act + '"]', $('#selToolbar'));
+    if (!button.querySelector('svg')) button.insertAdjacentHTML('afterbegin', String(icon(glyph, 15)) + ' ');
+  }
   on(document, 'mouseup', onMouseUp);
   on(document, 'selectionchange', onSelectionChange);
   on(document, 'mousedown', e => { if (!e.target.closest('#selToolbar')) { /* keep popover unless clicking outside it */ if (!e.target.closest('#popover') && !e.target.closest('dialog')) { const pop = $('#popover'); if (!pop.hidden && !pop.querySelector('textarea')) hidePopover(); } } });
@@ -1208,7 +1297,12 @@ function wire() {
     const ref = referenceAtClick(e);
     if (ref) previewReference(ref, { left: e.clientX, top: e.clientY - 6, bottom: e.clientY + 6 });
   });
-  $('#rTitle').onclick = () => editPaperModal(R.paper.id, p => { const t = $('#rTitle'); if (t) render(t, html`${p.title}<small>${PAPER_STATUS[p.status]}${p.noAI ? ' · 不发 AI' : ''}</small>`); });
+  $('#rTitle').onclick = () => editPaperModal(R.paper.id, p => {
+    const t = $('#rTitle');
+    if (!t) return;
+    t.title = p.title + ' · 编辑论文信息';
+    render(t, html`${p.title}<small>${PAPER_STATUS[p.status]}${p.demo ? ' · 教学示例' : ''}${p.noAI ? ' · 不发 AI' : ''}</small>`);
+  });
   $('#backBtn').onclick = navigateBack;
   $('#outlineBtn').onclick = () => setPanel($('#outlinePanel').hidden ? 'outline' : '');
   $('#searchBtn').onclick = () => setPanel($('#searchPanel').hidden ? 'search' : '');
@@ -1223,18 +1317,30 @@ function wire() {
   $('#searchNext').onclick = () => moveSearch(1);
   $('#nightBtn').onclick = () => {
     const settings = store.state.settings;
-    settings.pdfNight = !settings.pdfNight;
+    settings.pdfNight = !$('#doc').classList.contains('pdf-dark-page');
     setNightMode(settings.pdfNight);
     store.save();
   };
   $('#regionBtn').onclick = () => setRegionMode(!R.regionMode);
   on($('#doc'), 'pointerdown', regionPointerDown);
   $('#focusBtn').onclick = () => { R.focus = !R.focus; applyLayout(); };
-  $('#assistantRail').onclick = () => { store.state.layout.assistantVisible = true; store.save(); applyLayout(); };
+  $('#assistantRail').onclick = () => toggleAssistant(document.body.classList.contains('assistant-hidden'));
   const tb = $('#transBtn'); if (tb) { tb.onclick = onTransBtn; $('#transStop').onclick = () => { if (R.tr.running) R.tr.running.abort(); }; $('#transMenu').onclick = onTransMenu; }
   $('#endBtn').onclick = endReading;
-  $('#pager').onclick = e => { const b = e.target.closest('[data-zoom]'); if (!b || !R.pdf) return; if (b.dataset.zoom === 'auto') R.pdf.setZoom('auto'); else R.pdf.zoomStep(Number(b.dataset.zoom)); updateZoomLabel(); savePosition(); };
-  $('#pageInput').onchange = e => { const n = Number(e.target.value); if (R.pdf && n >= 1 && n <= R.pdf.pageCount) R.pdf.goTo(n); };
+  $('#prevPage').onclick = () => R.pdf.goTo(R.pdf.current - 1);
+  $('#nextPage').onclick = () => R.pdf.goTo(R.pdf.current + 1);
+  $('#pager').onclick = e => {
+    const zoom = e.target.closest('[data-zoom]')?.dataset.zoom;
+    if (!zoom || !R.pdf) return;
+    if (zoom === 'auto' || zoom === 'fit') R.pdf.setZoom(zoom);
+    else R.pdf.zoomStep(Number(zoom));
+    savePosition();
+  };
+  $('#pageInput').onchange = e => {
+    const n = Number(e.target.value);
+    if (Number.isInteger(n) && R.pdf && n >= 1 && n <= R.pdf.pageCount) R.pdf.goTo(n);
+    else if (R.pdf) updatePager();
+  };
   $('#pageInput').onkeydown = e => {
     if (e.key !== 'Enter' || !R.pdf) return;
     // Pressing Enter on the existing value does not fire a change event.
@@ -1258,6 +1364,8 @@ function onKey(e) {
     setPanel('search');
     return;
   }
+  if (e.key === 'Escape' && $('#readMore').open) { $('#readMore').open = false; $('#readMore summary').focus(); return; }
+  if (e.key === 'Escape' && R.drawerOpen && $('#popover').hidden && !$('#modal').open) { toggleAssistant(false); return; }
   if (e.key === 'Escape' && (!$('#searchPanel').hidden || !$('#outlinePanel').hidden)) { setPanel(); return; }
   if (e.key === 'Escape') { clearSelection(); hidePopover(); hideToolbar(); if (R.regionMode) setRegionMode(false); if (R.regionBox) { R.regionBox.remove(); R.regionBox = null; } if (R.focus) { R.focus = false; applyLayout(); } return; }
   if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;

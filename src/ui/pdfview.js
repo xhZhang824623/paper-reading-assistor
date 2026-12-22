@@ -1,6 +1,7 @@
 // PDF.js based page renderer with selectable text layer, offscreen canvas recycling, and overlays.
 import * as pdfjsLib from '../../vendor/pdfjs/pdf.min.mjs';
 import { linesFromItems, orderLinesForReading } from '../domain/reflow.js';
+import { icon } from './icons.js';
 import { dehyphenate } from '../domain/anchors.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('../../vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
@@ -11,10 +12,11 @@ const RECYCLE_BUFFER_PAGES = 4;
 const RECYCLE_DEBOUNCE_MS = 250;
 
 export class PdfView {
-  constructor(container, { onPageChange = null, onRendered = null } = {}) {
+  constructor(container, { onPageChange = null, onRendered = null, onScale = null } = {}) {
     this.container = container;
     this.onPageChange = onPageChange;
     this.onRendered = onRendered;
+    this.onScale = onScale;
     this.doc = null;
     this.pages = [];        // {num, proxy, width, height, el, row, side, vp1, rendered, task}
     this.zoom = 'auto';
@@ -34,7 +36,7 @@ export class PdfView {
       this._trackPage();
       this._scheduleRecycle();
     };
-    this._onResize = () => { if (this.zoom === 'auto') this._relayout(); };
+    this._onResize = () => { if (typeof this.zoom !== 'number') this._relayout(); };
     this.observer = null;
   }
 
@@ -81,7 +83,7 @@ export class PdfView {
       const w = this.container.clientWidth;
       if (Math.abs(w - this._lastW) < 2 || this.destroyed) return;
       this._lastW = w;
-      if (this.zoom === 'auto') { clearTimeout(this._roT); this._roT = setTimeout(() => { if (!this.destroyed) this._relayout(); }, 120); }
+      if (typeof this.zoom !== 'number') { clearTimeout(this._roT); this._roT = setTimeout(() => { if (!this.destroyed) this._relayout(); }, 120); }
     });
     this.ro.observe(this.container);
     this.restorePosition(page, fraction);
@@ -94,12 +96,16 @@ export class PdfView {
   _computeScale() {
     if (typeof this.zoom === 'number') return this.zoom;
     const maxW = Math.max(...this.pages.map(p => p.width), 1);
-    const avail = Math.max(320, this.container.clientWidth - PADDING - (this.side ? ROW_GAP : 0));
-    return Math.min(2.5, Math.max(0.4, avail / (maxW * (this.side ? 2 : 1))));
+    const avail = Math.max(240, this.container.clientWidth - PADDING - (this.side ? ROW_GAP : 0));
+    // Default to a readable column even on a wide monitor. Explicit fit uses all available space.
+    const column = avail / (this.side ? 2 : 1);
+    const width = this.zoom === 'auto' ? Math.min(column, 884) : column;
+    return Math.min(2.5, Math.max(0.25, width / maxW));
   }
 
   _applyScale() {
     this.scale = this._computeScale();
+    this.onScale?.(this.scale);
     for (const p of this.pages) {
       p.el.style.width = Math.floor(p.width * this.scale) + 'px';
       p.el.style.height = Math.floor(p.height * this.scale) + 'px';
@@ -497,18 +503,20 @@ export class PdfView {
     const items = (this.markers || []).filter(m => m.page === p.num).sort((a, b) => a.y - b.y || a.x - b.x);
     const groups = [];
     for (const m of items) {
-      const g = groups.find(g => Math.abs(m.y - g.y) < 0.012 && Math.abs(m.x - g.x) < 0.03);
+      // Notes share a margin lane. Combine nearby lines at the current zoom.
+      const g = groups.find(g => Math.abs(m.y - g.y) * p.el.offsetHeight < 22);
       if (g) { g.items.push(m); continue; }
-      groups.push({ x: m.x, y: m.y, items: [m] });
+      groups.push({ y: m.y, items: [m] });
     }
     for (const g of groups) {
       const el = document.createElement('button');
       el.className = 'pdf-marker note';
       el.dataset.ids = g.items.map(m => m.id).join(',');
-      el.style.left = (Math.min(0.985, g.x) * 100) + '%';
       el.style.top = (g.y * 100) + '%';
       el.title = g.items.map(m => m.title).join('\n');
-      el.innerHTML = '✎' + (g.items.length > 1 ? '<b>' + g.items.length + '</b>' : '');
+      el.setAttribute('aria-label', el.title);
+      if (g.items.length > 1) el.textContent = g.items.length;
+      else el.innerHTML = String(icon('note', 13));
       p.el.append(el);
     }
   }
