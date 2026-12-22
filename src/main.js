@@ -55,6 +55,9 @@ async function boot() {
   if (store.lastSaveError) {
     toast(`存储初始化失败（${store.lastSaveError.message}）。请检查数据后刷新，修改前请先导出备份。`, { type: 'error' });
   }
+  if (store.state.syncConflicts?.some(x => x.source === 'legacy-v3' && !x.restoredId)) {
+    toast('旧版页面有冲突。两份内容已保留，请到设置查看、恢复笔记或导出冲突记录。', { sticky: true });
+  }
   const fileConflict = () => toast('文件冲突：已保留目录版本。本机副本可在设置中选择“导出上次未确认的操作”找回。', { sticky: true });
   if (store.loadInfo.fileConflict) fileConflict();
   store.subscribe(type => {

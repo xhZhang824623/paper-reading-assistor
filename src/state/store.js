@@ -1,5 +1,6 @@
 // Persistence, Dropbox local-directory sync (`serve.py` -> `data/`), IndexedDB fallback,
 // and local-only API key isolation (`localStorage['paper-reading-keys-v2']`).
+import { consumeLegacy } from './legacy-inbox.js';
 import { sha256Hex } from '../domain/sha256.js';
 import { reconcile, prepareMigration, remapMigration, applySnapshot } from './reconcile.js';
 import { emptyState, normalize, newPaper, uid } from './schema.js';
@@ -10,12 +11,13 @@ import {
   setDbStorageMode,
   setDbApiBase,
   stateWithoutKeys,
-  dbGetAppStateWithMeta,
+  dbGetAppStateWithMeta, dbUpdateStatic,
   dbPutAppState,
   dbMigrateLocalFilesToServer, dbPending, dbAcknowledge, dbSaveRecovery, dbStageMigration,
   dbMigrationReceipt, dbSaveMigrationReceipt, dbFileRevision, dbFlushLocalFiles,
 } from './db.js';
 
+export const KEY_STATIC = 'paper-reading-static-v4';
 export const KEY_V2 = 'paper-reading-v2';
 export const KEY_V1 = 'paper-reading-v1';
 export const KEY_KEYS_V2 = 'paper-reading-keys-v2';
@@ -113,12 +115,13 @@ export function hasMeaningfulUserData(state) {
 }
 
 function readLocalStorageCandidate() {
+  let original;
   const ls = getLocalStorage();
   let linked = false, raw = null, source = 'fresh', migratedFromV1 = false, corrupt = false, savedAt = 0, hadLegacyInlineKey = false;
   if (!ls) return { state: null, source, migratedFromV1, corrupt, savedAt, hadLegacyInlineKey };
 
   try {
-    const v2 = ls.getItem(KEY_V2);
+    const v2 = original = ls.getItem(KEY_V2);
     if (v2) {
       raw = JSON.parse(v2);
       source = 'v2';
@@ -158,7 +161,7 @@ function readLocalStorageCandidate() {
       state = null;
     }
   }
-  return { state, linked, source: state ? source : 'fresh', migratedFromV1, corrupt, savedAt, hadLegacyInlineKey };
+  return { original, state, linked, source: state ? source : 'fresh', migratedFromV1, corrupt, savedAt, hadLegacyInlineKey };
 }
 
 function finalizeState(candidateState) {
@@ -175,11 +178,15 @@ function finalizeState(candidateState) {
   return state;
 }
 
-function writeLocalFallbackCache(json, savedAt, linked = false) {
+function writeLocalFallbackCache(json, savedAt, linked = false, separate = false) {
   const ls = getLocalStorage();
   if (!ls || json.length >= MAX_LOCALSTORAGE_BYTES ||
       new TextEncoder().encode(json).length >= MAX_LOCALSTORAGE_BYTES) return false;
   try {
+    if (separate) {
+      ls.setItem(KEY_STATIC, JSON.stringify({ savedAt, state: JSON.parse(json) }));
+      return true;
+    }
     ls.setItem(KEY_V2, json);
     if (savedAt) ls.setItem(KEY_META_V2, JSON.stringify({ savedAt, linked, length: json.length }));
     return true;
@@ -188,14 +195,29 @@ function writeLocalFallbackCache(json, savedAt, linked = false) {
   }
 }
 
-async function migrateLegacyKeys(state, local, idb) {
+// An already-loaded old page can put its original inline keys back on any
+// save. Redact only that exact old graph, never replace it with the v4 graph.
+// Recovery does not depend on delivery (or ordering) of storage events.
+function redactLegacy(original) {
+  const ls = getLocalStorage();
+  if (!original || !ls) return;
+  const raw = JSON.parse(original);
+  const ai = raw?.settings?.ai;
+  if (!ai?.apiKey && !Object.values(ai?.providers || {}).some(x => x?.apiKey)) return;
+  const clean = serializeState(raw);
+  if (ls.getItem(KEY_V2) === original) ls.setItem(KEY_V2, clean);
+}
+
+async function migrateLegacyKeys(state, local, idb, separate) {
   if (!local.hadLegacyInlineKey) return;
   try {
     writeLocalApiKeys(state);
+    if (separate) redactLegacy(local.original);
   } catch (err) {
     if (err.name !== 'QuotaExceededError' || !hasIndexedDB() || idb.error) throw err;
     // A v2 snapshot may already occupy the entire localStorage quota. Confirm
     // that the records are durable before making space for the key-only entry.
+    if (separate) throw err;
     if (!idb.state || local.savedAt > idb.savedAt) await dbPutAppState(state);
     const ls = getLocalStorage();
     const original = ls.getItem(KEY_V2);
@@ -260,8 +282,8 @@ async function putRemoteStateImmediate(jsonPayload, etag) {
 
 export const PENDING = 'paper-reading-pending:';
 
-async function pendingEntries() {
-  const rows = hasIndexedDB() ? await dbPending() : [];
+function localJournal() {
+  const rows = [];
   const ls = getLocalStorage();
   if (ls) {
     for (let i = 0; i < ls.length; i++) {
@@ -269,6 +291,12 @@ async function pendingEntries() {
       if (key?.startsWith(PENDING)) rows.push(JSON.parse(ls.getItem(key)));
     }
   }
+  return rows;
+}
+
+async function pendingEntries() {
+  const rows = hasIndexedDB() ? await dbPending() : [];
+  rows.push(...localJournal());
   const latest = new Map();
   for (const e of rows) if (e && !(latest.get(e.writer)?.seq >= e.seq)) latest.set(e.writer, e);
   return [...latest.values()].sort((a,b) => a.at - b.at);
@@ -468,6 +496,8 @@ export const store = {
     this._initializing = true;
     this._pending = null;
     this._retryDelay = 1500;
+    this._staticBase = null;
+    this._staticError = null;
     this._linked = false;
     this._remoteReady = false;
     this._etag = null;
@@ -486,7 +516,9 @@ export const store = {
     };
     this.state = finalizeState(local.state);
     try {
-      await migrateLegacyKeys(this.state, local, idb);
+      const separate = !status && !local.linked && !idb.linked && hasIndexedDB();
+      if (separate) this._staticError = new Error('旧版记录尚未导入，请重新加载');
+      await migrateLegacyKeys(this.state, local, idb, separate);
       const useIdb = idb.state && (!local.state || idb.savedAt >= local.savedAt);
       if (useIdb) {
         this.state = finalizeState(migrate(idb.state));
@@ -494,6 +526,26 @@ export const store = {
       }
       if (idb.error) throw idb.error;
       this._linked = !!(useIdb ? idb.linked : local.linked);
+      if (separate) {
+        let cached;
+        try { cached = JSON.parse(getLocalStorage()?.getItem(KEY_STATIC) || 'null'); }
+        catch { this.loadInfo.corrupt = true; }
+        const incoming = local.source === 'v2' && local.state ? stripApiKeys(local.state) : null;
+        const initial = stripApiKeys(this.state);
+        // A synchronous per-writer journal survives an interrupted ordinary
+        // save. Never replay an unconfirmed destructive commit this way.
+        const staged = localJournal().filter(e => e?.staticSave && e.legacy && e.tabBase);
+        const merged = await dbUpdateStatic((live, cursor, interrupted) => {
+          let current = live || initial;
+          if (cached?.state && !live) current = stripApiKeys(migrate(cached.state));
+          for (const edit of interrupted) current = reconcile(edit.base, edit.state, current);
+          return consumeLegacy(current, incoming, cursor);
+        }, null, staged);
+        this.state = finalizeState(migrate(merged));
+        this._staticBase = stripApiKeys(this.state);
+        this._staticError = null;
+        if (readLocalApiKeys()) redactLegacy(getLocalStorage()?.getItem(KEY_V2));
+      }
       this._base = stripApiKeys(this.state);
       this._rememberKeys();
       if (status) {
@@ -513,7 +565,7 @@ export const store = {
             inherited = prev.base;
           }
         }
-        await this._cache(stripApiKeys(this.state));
+        if (!this._staticBase) await this._cache(stripApiKeys(this.state));
         this._synced();
         this._retry();
       }
@@ -548,7 +600,9 @@ export const store = {
   // survives a stale cache, a lost PUT response, and another tab's cache writes.
   _cache(snapshot, entry = null) {
     const now = Date.now();
-    const wrote = writeLocalFallbackCache(JSON.stringify(snapshot), now, this._linked);
+    if (this._staticError) return Promise.reject(this._staticError);
+    const separate = !!this._staticBase && this.storageMode === 'indexeddb' && !this._linked;
+    const wrote = !separate && writeLocalFallbackCache(JSON.stringify(snapshot), now, this._linked);
     let journaled = !entry;
     const ls = getLocalStorage();
     if (entry && ls) {
@@ -562,7 +616,17 @@ export const store = {
     }
     const inherited = entry?.legacy && this._predecessors;
     const write = async () => {
-      if (hasIndexedDB()) {
+      if (separate) {
+        // A different v4 tab may have imported old-page edits while this
+        // reader stayed open. Commit only this tab's changes to the live graph.
+        const base = this._staticBase;
+        const committed = await dbUpdateStatic(live => ({
+          state: !live || serializeState(live) === serializeState(base)
+            ? snapshot : reconcile(base, snapshot, live),
+        }), entry);
+        this._staticBase = snapshot;
+        writeLocalFallbackCache(serializeState(committed), now, false, true);
+      } else if (hasIndexedDB()) {
         try { await dbPutAppState(snapshot, now, this._linked, entry); }
         catch (error) { if (!wrote || !journaled) throw error; }
       } else if (typeof window !== 'undefined' && (!wrote || !journaled)) {
@@ -651,6 +715,7 @@ export const store = {
       }
       const entry = this._entry(stripApiKeys(this.state));
       const remote = this.storageMode === 'dropbox-local';
+      if (this._staticBase && !remote && !this._linked) entry.staticSave = true;
       const durable = this._cache(entry.state, entry);
       this._pending = entry;
       this.syncStatus = 'syncing';
@@ -812,6 +877,11 @@ export const store = {
 };
 
 if (typeof globalThis.addEventListener === 'function') {
+  globalThis.addEventListener('storage', event => {
+    if (event.key !== KEY_V2 || !store._staticBase || store._linked || !readLocalApiKeys()) return;
+    try { redactLegacy(event.newValue); }
+    catch (error) { store._failed(error); }
+  });
   for (const event of ['online','focus']) globalThis.addEventListener(event, () => store.resume());
   globalThis.addEventListener('pagehide', () => { if (store._pending) store.flush(); });
 }

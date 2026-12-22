@@ -1,3 +1,4 @@
+import { legacyFraction } from '../domain/legacy-position.js';
 import { readerHeader, pageControls, bindPaging, updateZoomLabel, updatePager } from './reader-controls.js';
 import { listeners } from './controls.js';
 import { placeTools } from './reading-model.js';
@@ -232,7 +233,11 @@ async function showDoc() {
     $('#pdfTools').hidden = false;
     $('#nightBtn').hidden = false;
     $('#pageTotal').textContent = pdf.pageCount;
-    pdf.restorePosition(pos.page || 1, pos.fraction);
+    const fraction = legacyFraction(pos, pdf.pages, store.state.layout, {
+      width: window.innerWidth, height: window.innerHeight,
+      scrollbar: doc.offsetWidth - doc.clientWidth,
+    }, pdf.side);
+    pdf.restorePosition(pos.page || 1, fraction);
     updatePager(R.pdf);
     R.restoring = false;
   } else {

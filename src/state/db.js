@@ -328,3 +328,35 @@ export async function dbMigrateLocalFilesToServer(state, files = {}, migration =
   }
   return { migrated, conflicts };
 }
+
+// Serialize concurrent static tabs with the IndexedDB transaction itself.
+// Advancing the old-page cursor without its rows would lose them on a crash.
+export async function dbUpdateStatic(update, entry, staged = []) {
+  return withStore('readwrite', s => {
+    const read = s.get(APP_STATE_KEY);
+    const meta = s.get(APP_STATE_META_KEY);
+    const persisted = staged.map(e => s.get('pending:' + e.writer));
+    const cursor = s.get('legacy-v3');
+    let next;
+    cursor.onsuccess = () => {
+      try {
+        if (meta.result?.linked) throw new Error('已连接本地目录，请重新加载');
+        const retry = [];
+        staged.forEach((e,i) => {
+          const known = persisted[i].result;
+          if (known && known.seq >= e.seq) return;
+          retry.push({ base: known?.state || e.base, state: e.state });
+          s.put(e, 'pending:' + e.writer);
+        });
+        next = update(read.result, cursor.result, retry);
+        s.put(stateWithoutKeys(next.state), APP_STATE_KEY);
+        s.put({savedAt: Date.now(), linked:false}, APP_STATE_META_KEY);
+        if (next.cursor) s.put(next.cursor, 'legacy-v3');
+        if (entry) s.put(entry, 'pending:' + entry.writer);
+      } catch {
+        try { s.transaction.abort(); } catch { /* already aborted */ }
+      }
+    };
+    return () => next.state;
+  }, APP_STATE);
+}

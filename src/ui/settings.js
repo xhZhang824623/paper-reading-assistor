@@ -1,7 +1,8 @@
-import { store, KEY_V2, KEY_KEYS_V2, KEY_META_V2, PENDING } from '../state/store.js';
+import { restorableNotes } from '../state/legacy-inbox.js';
+import { store, KEY_STATIC, KEY_V2, KEY_KEYS_V2, KEY_META_V2, PENDING } from '../state/store.js';
 import { $, html, raw, render, toast, confirmDialog, download } from './dom.js';
 import { PROVIDERS, EFFORTS, aiReady, testConnection, providerConfig } from '../ai/adapter.js';
-import { AI_PROVIDERS, newPaper } from '../state/schema.js';
+import { AI_PROVIDERS, newPaper, uid } from '../state/schema.js';
 import { exportJSON, mergeImport, knowledgeMarkdown } from '../domain/export.js';
 import { demoPaper } from '../data/demo-paper.js';
 import { dbRecovery } from '../state/db.js';
@@ -117,6 +118,12 @@ export async function show(container) {
           <button class="btn" id="importJson">从备份恢复…</button>
           <button class="btn" id="exportKnowledge">导出知识（Markdown）</button>
         </div>
+        ${restorableNotes(s).map(x => html`<details class="legacy-conflict">
+          <summary>旧版笔记冲突 · ${(x.oldPage || x.before).quote || '无摘录'}</summary>
+          <p>当前内容 · ${x.current ? x.current.text || '高亮' : '已删除'}</p>
+          <p>${x.oldPage ? '旧页内容' : '旧页删除前'} · ${(x.oldPage || x.before).text || '高亮'}</p>
+          <button class="btn" data-recover-legacy="${s.syncConflicts.indexOf(x)}">恢复为独立笔记</button>
+        </details>`)}
         <input type="file" id="importFile" accept="application/json,.json" hidden>
         ${isDropbox ? html`<p class="hint">此处显示本地目录的读写状态。请在 Dropbox 客户端确认两台电脑同步完成后再重新加载，避免同时编辑。</p>` : ''}
         <p class="hint">JSON 备份包含阅读记录，不含 API Key 和 PDF。恢复时只添加缺少的记录，已有内容保持不变。可重新导入同一份 PDF 关联论文。</p>
@@ -229,6 +236,24 @@ export async function show(container) {
     if (recovery) download(JSON.stringify(recovery, null, 2), 'recovery.json', 'application/json');
     else toast('暂无未确认操作副本');
   };
+  for (const button of container.querySelectorAll('[data-recover-legacy]')) {
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        await store.commit(draft => {
+          const conflict = draft.syncConflicts[Number(button.dataset.recoverLegacy)];
+          if (!restorableNotes(draft).includes(conflict)) return;
+          conflict.restoredId = uid();
+          draft.notes.push({ ...(conflict.oldPage || conflict.before), id: conflict.restoredId });
+        });
+        show(container);
+        toast('已恢复为独立笔记，原记录保留');
+      } catch {
+        button.disabled = false;
+        toast('未能保存恢复结果，请导出冲突记录后重试', {type:'error'});
+      }
+    };
+  }
   $('#exportConflicts').onclick = () => download(JSON.stringify(s.syncConflicts, null, 2), 'conflicts.json', 'application/json');
   $('#exportJson').onclick = () => download(exportJSON(s), 'paper-reading-backup-' + new Date().toISOString().slice(0, 10) + '.json', 'application/json');
   $('#exportKnowledge').onclick = () => download(knowledgeMarkdown(s), 'knowledge.md', 'text/markdown');
@@ -260,6 +285,7 @@ export async function show(container) {
     if (!await confirmDialog({ title: '清空本机全部数据？', message, confirmText: '全部清空', danger: true })) return;
     await store.flush();
     try {
+      localStorage.removeItem(KEY_STATIC);
       localStorage.removeItem(KEY_V2);
       localStorage.removeItem(KEY_KEYS_V2);
       localStorage.removeItem(KEY_META_V2);
