@@ -117,10 +117,10 @@ function collectRecentReflections(s) {
 export function show(container) {
   destroy();
   const mountEvents = events = listeners();
-  unsub = store.subscribe(type => {
-    if (type === 'metadata-enriched' && events === mountEvents) show(container);
-  });
-  const s = store.state;
+
+  function draw() {
+    if (events !== mountEvents) return;
+    const s = store.state;
   const today = dayKey(new Date());
   const byOpened = (a, b) =>
     (Number(Boolean(b.lastOpenedAt)) - Number(Boolean(a.lastOpenedAt)))
@@ -345,13 +345,19 @@ export function show(container) {
       </div>
     </section>
   </div>`);
+  }
+
+  draw();
+  unsub = store.subscribe(type => {
+    if (type === 'metadata-enriched' && events === mountEvents) draw();
+  });
 
   mountEvents.on(container, 'click', e => {
     const b = e.target.closest('button');
     if (!b) return;
-    if (b.hasAttribute('data-identifier')) importByIdentifierModal(() => { if (events === mountEvents) show(container); });
+    if (b.hasAttribute('data-identifier')) importByIdentifierModal(() => draw());
     if (b.dataset.import !== undefined) $('#fileInput').click();
-    if (b.dataset.editMeta) editPaperModal(b.dataset.editMeta, () => { if (events === mountEvents) show(container); });
+    if (b.dataset.editMeta) editPaperModal(b.dataset.editMeta, () => draw());
     if (b.dataset.open) location.hash = '#/read/' + encodeURIComponent(b.dataset.open);
     if (b.dataset.review) location.hash = '#/review/' + encodeURIComponent(b.dataset.review);
     if (b.dataset.reveal !== undefined) {
@@ -365,7 +371,7 @@ export function show(container) {
       if (idx === -1) return;
       store.state.knowledge[idx] = applyRecall(store.state.knowledge[idx], b.dataset.ok === '1');
       store.save();
-      if (events === mountEvents) show(container);
+      draw();
     }
   });
 }

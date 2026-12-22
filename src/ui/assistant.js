@@ -20,6 +20,17 @@ import { editKnowledgeModal, explanationModal, glossaryModal, kindBadge } from '
 import { touchSession, activeSession } from '../domain/session.js';
 import { paperEvidence } from '../domain/review.js';
 import { reviewMarkdown, fileSafe } from '../domain/export.js';
+import {
+  QUOTA_WARNING,
+  stageReviewDraftField,
+  markReviewDraftInFlight,
+  acknowledgeReviewDraft,
+  clearUnprotectedReviewDraft,
+  hasUnprotectedReviewDrafts,
+  getReviewDraftConflicts,
+  formatReviewDraftConflicts,
+  dismissReviewDraftConflicts,
+} from './review-draft.js';
 
 const AI_ACTIONS = ['translate', 'explain', 'summarize', 'ask'];
 
@@ -40,7 +51,13 @@ export function mountAssistant(root, ctx) {
   // Flush AND release the debounced function only when unmounting or replacing the review inputs.
   const destroyReviewAutosave = () => { reviewAutosave?.flush?.(); reviewAutosave = null; };
   lifeEvents.on(window, 'pagehide', flushPendingReview);
-  lifeEvents.on(window, 'beforeunload', flushPendingReview);
+  lifeEvents.on(window, 'beforeunload', e => {
+    flushPendingReview();
+    if (hasUnprotectedReviewDrafts()) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
   lifeEvents.on(document, 'visibilitychange', () => {
     if (document.visibilityState === 'hidden') flushPendingReview();
   });
@@ -135,6 +152,7 @@ export function mountAssistant(root, ctx) {
     const r = reviewFor(p.id);
     const ev = paperEvidence(store.state, p.id);
     const openQ = ev.questions.filter(q => !q.resolved).length + ev.unclear.length;
+    const draftConflicts = getReviewDraftConflicts(p.id);
 
     render(body, html`<div class="drawer-review">
       <div class="drawer-review-head">
@@ -144,7 +162,14 @@ export function mountAssistant(root, ctx) {
         </div>
         <a class="btn btn-ghost btn-sm" href="#/review/${encodeURIComponent(p.id)}" title="打开全屏复盘与 AI 草稿页">完整页 ${icon('external', 12)}</a>
       </div>
-      <div class="autosave" id="drawerAutosave">${r.draftAt ? '草稿自动保存于 ' + fmtDateTime(r.draftAt) : '边读边记，输入后自动保存'}</div>
+      <div class="autosave" id="drawerAutosave">${draftConflicts ? '检测到另一标签页已更新此复盘，已保留最新落盘内容' : r.draftAt ? '草稿自动保存于 ' + fmtDateTime(r.draftAt) : '边读边记，输入后自动保存'}</div>
+      ${draftConflicts ? html`<div class="note-banner" id="drawerDraftConflict">
+        <div class="row-between" style="gap:8px">
+          <span class="small">未覆盖其他标签页的保存，你的未合并本机草稿如下：</span>
+          <button type="button" class="btn btn-sm btn-ghost" data-dismiss-draft-conflict>忽略草稿</button>
+        </div>
+        <div class="small muted" style="margin-top:4px;white-space:pre-wrap">${formatReviewDraftConflicts(draftConflicts)}</div>
+      </div>` : ''}
       <div class="field">
         <label for="drSummary">核心总结（问题 / 方法 / 证据 / 局限）</label>
         <textarea id="drSummary" rows="4" placeholder="这篇论文解决什么问题？核心方法与关键实验证据是什么？">${r.human.summary}</textarea>
@@ -165,30 +190,43 @@ export function mountAssistant(root, ctx) {
 
     const inputs = { summary: $('#drSummary', body), takeaways: $('#drTakeaways', body), gaps: $('#drGaps', body) };
     const shown = Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value]));
+    const committed = { ...shown };
     const dirty = new Set();
     const hint = $('#drawerAutosave', body);
     let seq = 0;
+    let latestUnprotectedToken = 0;
 
     reviewAutosave = debounce(() => {
       const before = {};
+      const savedFields = {};
       const cur = reviewFor(p.id);
       for (const key of dirty) {
         if (!inputs[key]?.isConnected) continue;
         const text = inputs[key].value;
         if (text === shown[key]) continue;
         before[key] = shown[key];
-        cur.human[key] = shown[key] = text;
+        cur.human[key] = shown[key] = savedFields[key] = text;
       }
       dirty.clear();
-      if (!Object.keys(before).length) return;
+      if (!Object.keys(before).length) {
+        if (latestUnprotectedToken > 0) {
+          const snap = latestUnprotectedToken;
+          Promise.resolve(store._idbWritePromise).then(() => clearUnprotectedReviewDraft(p.id, snap));
+        }
+        return;
+      }
       const at = cur.draftAt = new Date().toISOString();
       const rev = ++seq;
+      const tokenSnap = latestUnprotectedToken;
+      markReviewDraftInFlight(p.id, savedFields);
       const res = store.save({ paperId: p.id, before });
       counts();
       if (!res.ok) {
         if (rev === seq && hint?.isConnected) hint.textContent = '保存未确认，请先复制内容';
       } else {
         res.durable.then(() => {
+          Object.assign(committed, savedFields);
+          acknowledgeReviewDraft(p.id, savedFields, tokenSnap);
           if (rev === seq && hint?.isConnected) hint.textContent = '草稿已存本机 · ' + fmtDateTime(at);
         }, () => {
           if (rev === seq && hint?.isConnected) hint.textContent = '保存失败，请检查存储状态';
@@ -200,7 +238,16 @@ export function mountAssistant(root, ctx) {
       node.oninput = () => {
         seq++;
         dirty.add(key);
-        if (hint) hint.textContent = '正在自动保存…';
+        const validPaperIds = new Set(store.state.papers.map(x => x.id));
+        const draftRes = stageReviewDraftField(p.id, key, node.value, committed[key], { validPaperIds });
+        if (!draftRes.saved) {
+          latestUnprotectedToken = Math.max(latestUnprotectedToken, draftRes.unprotectedToken || 0);
+          if (hint) hint.textContent = QUOTA_WARNING;
+        } else if (hint) {
+          hint.textContent = '正在自动保存…';
+        }
+        const conflictEl = $('#drawerDraftConflict', body);
+        if (conflictEl && !getReviewDraftConflicts(p.id)) conflictEl.remove();
         reviewAutosave?.();
       };
     }
@@ -320,6 +367,11 @@ export function mountAssistant(root, ctx) {
     const b = e.target.closest('button');
     if (!b) return;
     const s = store.state;
+    if ('dismissDraftConflict' in b.dataset) {
+      dismissReviewDraftConflicts(paper().id);
+      $('#drawerDraftConflict', root)?.remove();
+      return;
+    }
     if ('drawerExport' in b.dataset) {
       flushPendingReview();
       const p = paper();

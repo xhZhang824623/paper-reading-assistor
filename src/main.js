@@ -4,6 +4,7 @@ import { closeStaleSessions } from './domain/session.js';
 import { $, toast } from './ui/dom.js';
 import { initSidebar, updateSidebar, applySidebar, openMobileNav } from './ui/sidebar.js';
 import { initImport } from './ui/import.js';
+import { reconcilePendingReviewDrafts, hasUnprotectedReviewDrafts } from './ui/review-draft.js';
 import * as home from './ui/home.js';
 import * as library from './ui/library.js';
 import * as reader from './ui/reader.js';
@@ -69,6 +70,9 @@ async function route() {
 
 async function boot() {
   await store.init();
+  if (!store.lastSaveError) {
+    try { await reconcilePendingReviewDrafts(store); } catch (err) { console.error(err); }
+  }
   applySettings();
   initSidebar();
   initImport();
@@ -98,6 +102,7 @@ async function boot() {
       toast('发现并发修改，已保留两个版本。请在设置中导出冲突记录。', { sticky: true });
     }
     if (type === 'reload') {
+      if (!store.lastSaveError) reconcilePendingReviewDrafts(store).catch(err => console.error(err));
       applySettings();
       applySidebar();
       route();
@@ -112,6 +117,12 @@ async function boot() {
   if (store.loadInfo.corrupt) toast('本机缓存无法读取，请检查论文和笔记是否完整。', { type: 'error' });
   if (!location.hash) history.replaceState(null, '', '#/library');
   window.addEventListener('hashchange', route);
+  window.addEventListener('beforeunload', e => {
+    if (hasUnprotectedReviewDrafts()) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
   await route();
 }
 

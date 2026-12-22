@@ -13,6 +13,17 @@ import { reviewDraftPrompt } from '../ai/prompts.js';
 import { renderDiagrams } from './mermaid.js';
 import { renderMath } from './math.js';
 import { renderSvgFigures } from './figures.js';
+import {
+  QUOTA_WARNING,
+  stageReviewDraftField,
+  markReviewDraftInFlight,
+  acknowledgeReviewDraft,
+  clearUnprotectedReviewDraft,
+  hasUnprotectedReviewDrafts,
+  getReviewDraftConflicts,
+  formatReviewDraftConflicts,
+  dismissReviewDraftConflicts,
+} from './review-draft.js';
 
 const NOTION_URL = 'https://app.notion.com/p/3f709d6e364e812a9181c4dcd9fb4da0';
 let autosave = null;
@@ -69,7 +80,14 @@ export function show(container, { id }) {
           <div id="aiDraft">${r.ai ? html`<div class="small muted" style="margin-bottom:6px">${r.ai.status === 'demo' ? '示例草稿' : r.ai.model} · ${fmtDateTime(r.ai.generatedAt)} · 草稿只依据下方证据，不会覆盖你写的内容</div><div class="md" id="aiDraftBody">${markdownLite(r.ai.summary)}</div>` : html`<p class="small muted">根据高亮、笔记和提问生成一份论文总结草稿。证据不足的地方会标注，不会替你写结论。</p>`}</div>
         </div>
         <div class="card">
-          <div class="row-between"><h2>我的复盘</h2><span class="autosave" id="autosaveHint">${r.draftAt ? '草稿自动保存于 ' + fmtDateTime(r.draftAt) : '输入后自动保存'}</span></div>
+          <div class="row-between"><h2>我的复盘</h2><span class="autosave" id="autosaveHint">${getReviewDraftConflicts(id) ? '检测到另一标签页已更新此复盘，已保留最新落盘内容' : r.draftAt ? '草稿自动保存于 ' + fmtDateTime(r.draftAt) : '输入后自动保存'}</span></div>
+          ${getReviewDraftConflicts(id) ? html`<div class="note-banner" id="reviewDraftConflict" style="margin-bottom:10px">
+            <div class="row-between" style="gap:8px">
+              <span class="small">未覆盖其他标签页的保存，你的未合并本机草稿如下：</span>
+              <button type="button" class="btn btn-sm btn-ghost" data-dismiss-draft-conflict>忽略草稿</button>
+            </div>
+            <div class="small muted" style="margin-top:4px;white-space:pre-wrap">${formatReviewDraftConflicts(getReviewDraftConflicts(id))}</div>
+          </div>` : ''}
           <div class="field"><label>论文总结（研究问题 / 方法 / 主要发现 / 局限）</label><textarea id="hSummary" placeholder="这篇论文想解决什么问题？怎么做的？证据是什么？哪里站不住？">${r.human.summary}</textarea></div>
           <div class="field"><label>我的收获（和我的研究有什么关系）</label><textarea id="hTakeaways" placeholder="可以借用的方法、可以对比的结果、值得追的参考文献…">${r.human.takeaways}</textarea></div>
           <div class="field"><label>还没想清楚的</label><textarea id="hGaps" placeholder="读完仍然不确定的点，下次回来要先看哪里。">${r.human.gaps}</textarea></div>
@@ -87,36 +105,54 @@ export function show(container, { id }) {
   // Only submit changed inputs, based on the text the editor actually showed.
   const inputs = { summary: $('#hSummary'), takeaways: $('#hTakeaways'), gaps: $('#hGaps') };
   const shown = Object.fromEntries(Object.entries(inputs).map(([key, node]) => [key, node.value]));
+  const committed = { ...shown };
   const dirty = new Set();
   const hint = $('#autosaveHint');
   let sequence = 0;
+  let latestUnprotectedToken = 0;
   autosave = debounce(() => {
     const before = {};
+    const savedFields = {};
     const current = reviewFor(id);
     for (const key of dirty) {
+      if (!inputs[key]?.isConnected) continue;
       const text = inputs[key].value;
       if (text === shown[key]) continue;
       before[key] = shown[key];
-      current.human[key] = shown[key] = text;
+      current.human[key] = shown[key] = savedFields[key] = text;
     }
     dirty.clear();
     if (!Object.keys(before).length) {
-      hint.textContent = store.lastSaveError ? '保存未确认，请先复制草稿' : '没有新改动';
+      if (latestUnprotectedToken > 0) {
+        const snap = latestUnprotectedToken;
+        Promise.resolve(store._idbWritePromise).then(() => clearUnprotectedReviewDraft(id, snap));
+      }
+      if (hint?.isConnected) hint.textContent = store.lastSaveError ? '保存未确认，请先复制草稿' : '没有新改动';
       return;
     }
     const at = current.draftAt = new Date().toISOString();
     const revision = ++sequence;
+    const tokenSnap = latestUnprotectedToken;
+    markReviewDraftInFlight(id, savedFields);
     const failed = () => {
-      if (revision === sequence) hint.textContent = '保存失败，请先复制草稿。JSON 不含未保存的编辑';
+      if (revision === sequence && hint?.isConnected) hint.textContent = '保存失败，请先复制草稿。JSON 不含未保存的编辑';
     };
     const res = store.save({ paperId: id, before });
     if (!res.ok) failed();
     else res.durable.then(() => {
-      if (revision === sequence) hint.textContent = '草稿已存本机 ' + fmtDateTime(at);
+      Object.assign(committed, savedFields);
+      acknowledgeReviewDraft(id, savedFields, tokenSnap);
+      if (revision === sequence && hint?.isConnected) hint.textContent = '草稿已存本机 ' + fmtDateTime(at);
     }, failed);
   }, 700);
   mountEvents.on(window, 'pagehide', flushDraft);
-  mountEvents.on(window, 'beforeunload', flushDraft);
+  mountEvents.on(window, 'beforeunload', e => {
+    flushDraft();
+    if (hasUnprotectedReviewDrafts()) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
   mountEvents.on(document, 'visibilitychange', () => {
     if (document.visibilityState === 'hidden') flushDraft();
   });
@@ -124,7 +160,16 @@ export function show(container, { id }) {
     node.oninput = () => {
       sequence++;
       dirty.add(key);
-      hint.textContent = '正在保存…';
+      const validPaperIds = new Set(store.state.papers.map(x => x.id));
+      const draftRes = stageReviewDraftField(id, key, node.value, committed[key], { validPaperIds });
+      if (!draftRes.saved) {
+        latestUnprotectedToken = Math.max(latestUnprotectedToken, draftRes.unprotectedToken || 0);
+        hint.textContent = QUOTA_WARNING;
+      } else {
+        hint.textContent = '正在保存…';
+      }
+      const conflictEl = $('#reviewDraftConflict', container);
+      if (conflictEl && !getReviewDraftConflicts(id)) conflictEl.remove();
       autosave();
     };
   }
@@ -148,6 +193,11 @@ export function show(container, { id }) {
   mountEvents.on(container, 'click', e => {
     const b = e.target.closest('button');
     if (!b) return;
+    if ('dismissDraftConflict' in b.dataset) {
+      dismissReviewDraftConflicts(id);
+      $('#reviewDraftConflict', container)?.remove();
+      return;
+    }
     if (b.dataset.addK) editKnowledgeModal(null, () => { if (events === mountEvents) show(container, { id }); }, { kind: b.dataset.addK, paperId: id });
     if (b.dataset.editK) editKnowledgeModal(b.dataset.editK, () => { if (events === mountEvents) show(container, { id }); });
   });
