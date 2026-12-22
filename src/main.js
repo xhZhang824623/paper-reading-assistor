@@ -13,6 +13,7 @@ import * as settings from './ui/settings.js';
 
 const views = { home, library, read: reader, review, knowledge, settings };
 let active = null;
+let routeSeq = 0;
 
 export function applySettings() {
   const s = store.state;
@@ -36,22 +37,32 @@ function parseHash() {
 }
 
 async function route() {
+  const seq = ++routeSeq;
   const { name, params } = parseHash();
   openMobileNav(false);
-  if (active && active.mod.destroy) { try { await active.mod.destroy(); } catch (err) { console.error(err); } }
+  const prev = active;
+  active = null;
+  if (prev && prev.mod.destroy) {
+    try { await prev.mod.destroy(); } catch (err) { console.error(err); }
+  }
+  if (seq !== routeSeq) return;
   const container = $('#view');
+  container.onclick = container.ondblclick = container.onchange = container.oninput = container.onkeydown = container.onkeyup = container.onsubmit = null;
   container.innerHTML = '';
   document.body.className = document.body.className.replace(/\broute-\S+/g, '').trim();
   document.body.classList.add('route-' + name);
   document.body.classList.remove('reader-focus');
   const mod = views[name];
-  active = { name, mod };
+  active = { name, mod, seq };
+  updateSidebar(name, params);
   try {
     await mod.show(container, params);
   } catch (err) {
+    if (seq !== routeSeq) return;
     console.error(err);
     container.innerHTML = '<div class="page"><div class="danger-banner">页面渲染出错：' + (err && err.message ? String(err.message).replace(/</g, '&lt;') : '未知错误') + '</div></div>';
   }
+  if (seq !== routeSeq) return;
   updateSidebar(name, params);
   if (name !== 'read' && name !== 'library') container.scrollTop = 0;
 }
@@ -92,7 +103,8 @@ async function boot() {
       route();
       return;
     }
-    updateSidebar(active ? active.name : '', parseHash().params);
+    const parsed = parseHash();
+    updateSidebar(active ? active.name : parsed.name, parsed.params);
   });
   if (!store.lastSaveError && closeStaleSessions(store.state)) store.save();
   if (store.loadInfo.migratedFromV1) toast('已从旧版本迁移你的论文、笔记和记录。旧数据保留未动。', { type: 'ok', sticky: true });

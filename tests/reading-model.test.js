@@ -68,6 +68,7 @@ test('raw identifier titles and compact sidebar truncation format unenriched fil
   assert.ok(compact.includes('…') && compact.length <= 22);
   assert.equal(paperJumpHref('p-1', { noteId: 'n-2' }), '#/read/p-1/note/n-2');
   assert.equal(paperJumpHref('p-1', { eventId: 'e-3' }), '#/read/p-1/event/e-3');
+  assert.equal(paperJumpHref('p-1', { knowledgeId: 'k-5' }), '#/read/p-1/knowledge/k-5');
   assert.equal(paperJumpHref('p-1', { page: 4 }), '#/read/p-1/page/4');
 });
 
@@ -97,4 +98,42 @@ test('knowledgeStream unifies cross-paper questions, notes, highlights, reviews 
   assert.equal(knowledgeStream(state, { segment: 'question' }).list.length, 2);
   assert.equal(knowledgeStream(state, { segment: 'review', q: 'suturing' }).list[0].paperId, 'p1');
   assert.equal(knowledgeStream(state, { segment: 'all', q: 'dVRK' }).list[0].id, 'note:n2');
+});
+
+test('knowledgeStream distinguishes exact-anchor saved phrases from page-only terms', () => {
+  const state = {
+    papers: [{ id: 'p1', title: 'Domain Shift Study', status: 'reading' }],
+    notes: [],
+    events: [],
+    reviews: {},
+    knowledge: [
+      {
+        id: 'k-anchored',
+        paperId: 'p1',
+        kind: 'phrase',
+        term: 'fails gracefully under domain shift',
+        status: 'learning',
+        createdAt: '2026-12-22T11:00:00Z',
+        contexts: [{ paperId: 'p1', sentence: 'Our policy fails gracefully under domain shift.', page: 3, anchor: { kind: 'pdf', page: 3, rects: [{ x: 0.1, y: 0.2, w: 0.4, h: 0.03 }] } }],
+      },
+      {
+        id: 'k-page-only',
+        paperId: 'p1',
+        kind: 'word',
+        term: 'homeomorphic',
+        status: 'learning',
+        createdAt: '2026-12-22T10:00:00Z',
+        contexts: [{ paperId: 'p1', sentence: 'A homeomorphic mapping.', page: 5 }],
+      },
+    ],
+  };
+  const { list } = knowledgeStream(state, { segment: 'term' });
+  const anchored = list.find(x => x.id === 'term:k-anchored');
+  const pageOnly = list.find(x => x.id === 'term:k-page-only');
+  assert.equal(anchored.exactAnchor, true);
+  assert.equal(anchored.page, 3);
+  assert.equal(anchored.href, '#/read/p1/knowledge/k-anchored');
+  assert.equal(pageOnly.exactAnchor, false);
+  assert.equal(pageOnly.page, 5);
+  assert.equal(pageOnly.href, '#/read/p1/page/5');
 });

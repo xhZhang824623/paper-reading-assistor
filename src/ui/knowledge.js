@@ -102,6 +102,7 @@ function renderTermCard(item) {
   const k = item.knowledge;
   const ev = item.event;
   const ctxs = k.contexts || [];
+  const jumpLabel = item.exactAnchor ? '跳回原文' : item.page ? `跳至第 ${item.page} 页` : '打开论文';
   return html`<article class="k-card k-card-term" data-k="${k.id}">
     <header class="k-card-head">
       ${kindBadge(k.kind)}
@@ -125,17 +126,18 @@ function renderTermCard(item) {
       ${k.paperId ? html`<a class="k-source-link truncate" href="${item.href}">${icon('file', 13)}<span>${item.paperTitle}</span></a>` : html`<span class="muted small">通用学术积累</span>`}
       ${item.page ? html`<span class="page-pill">P.${item.page}</span>` : ''}
       <span class="k-card-time">${fmtDate(k.createdAt)}${k.nextReviewAt && k.status !== 'known' ? ` · 下次复习 ${fmtDate(k.nextReviewAt)}` : ''}</span>
-      ${k.paperId ? html`<a class="btn btn-sm btn-subtle k-jump-btn" href="${item.href}"><span>跳回原文</span>${icon('forward', 13)}</a>` : ''}
+      ${k.paperId ? html`<a class="btn btn-sm btn-subtle k-jump-btn" href="${item.href}"><span>${jumpLabel}</span>${icon('forward', 13)}</a>` : ''}
     </footer>
   </article>`;
 }
 
 export function show(container) {
   destroy();
-  events = listeners();
+  const mountEvents = events = listeners();
   const s = store.state;
 
   function draw(preserveFocus = false) {
+    if (events !== mountEvents) return;
     const now = new Date().toISOString();
     const dueIds = new Set(dueItems(s.knowledge, now).map(k => k.id));
     const { list, total } = knowledgeStream(s, { ...filters, dueIds });
@@ -253,7 +255,7 @@ export function show(container) {
       draw();
       return;
     }
-    if ('add' in d) editKnowledgeModal(null, () => draw(true), { kind: filters.termKind || 'concept' });
+    if ('add' in d) editKnowledgeModal(null, () => { if (events === mountEvents) draw(true); }, { kind: filters.termKind || 'concept' });
     if ('export' in d) download(knowledgeMarkdown(s), 'knowledge.md', 'text/markdown');
     if (d.resolveNote) {
       const note = s.notes.find(n => n.id === d.resolveNote);
@@ -261,6 +263,7 @@ export function show(container) {
     }
     if (d.delNote) {
       if (await confirmDialog({ title: '删除这条批注？', message: '对应的 PDF 高亮与文字都会删除。', confirmText: '删除', danger: true })) {
+        if (events !== mountEvents) return;
         s.notes = s.notes.filter(n => n.id !== d.delNote);
         store.save();
         draw(true);
@@ -288,9 +291,10 @@ export function show(container) {
       const i = s.knowledge.findIndex(k => k.id === d.recall);
       if (i > -1) { s.knowledge[i] = applyRecall(s.knowledge[i], d.ok === '1'); store.save(); draw(true); }
     }
-    if (d.edit) editKnowledgeModal(d.edit, () => draw(true));
+    if (d.edit) editKnowledgeModal(d.edit, () => { if (events === mountEvents) draw(true); });
     if (d.delete) {
       if (await confirmDialog({ title: '删除这条知识词条？', message: '删除后无法恢复。', confirmText: '删除', danger: true })) {
+        if (events !== mountEvents) return;
         s.knowledge = s.knowledge.filter(k => k.id !== d.delete);
         store.save();
         draw(true);

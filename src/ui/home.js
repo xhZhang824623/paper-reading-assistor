@@ -7,16 +7,24 @@ import { reviewPrompt } from '../domain/knowledge.js';
 import { PAPER_STATUS } from '../state/schema.js';
 import { $, $$, html, render, relTime, fmtDate } from './dom.js';
 import { icon } from './icons.js';
-import { mobileNavButton, sidebarExpandButton } from './controls.js';
+import { listeners, mobileNavButton, sidebarExpandButton } from './controls.js';
 import { isRawIdentifierTitle, paperJumpHref } from './reading-model.js';
 import { dehyphenate, highlightColorMeta } from '../domain/anchors.js';
 import { dueItems, upcomingItems, applyRecall, formatDuration, sessionDurationMs } from '../domain/review.js';
 import { lastSession } from '../domain/session.js';
 import { countByDay, heatmap, dayKey, weekSummary } from '../domain/stats.js';
 
-store.subscribe(type => {
-  if (type === 'metadata-enriched' && document.body.classList.contains('route-home')) show($('#view'));
-});
+let events = null;
+let unsub = null;
+
+export function destroy() {
+  events?.dispose();
+  events = null;
+  if (unsub) {
+    unsub();
+    unsub = null;
+  }
+}
 
 function sessionLine(p) {
   const s = lastSession(store.state, p.id);
@@ -107,6 +115,11 @@ function collectRecentReflections(s) {
 }
 
 export function show(container) {
+  destroy();
+  const mountEvents = events = listeners();
+  unsub = store.subscribe(type => {
+    if (type === 'metadata-enriched' && events === mountEvents) show(container);
+  });
   const s = store.state;
   const today = dayKey(new Date());
   const byOpened = (a, b) =>
@@ -333,12 +346,12 @@ export function show(container) {
     </section>
   </div>`);
 
-  container.onclick = e => {
+  mountEvents.on(container, 'click', e => {
     const b = e.target.closest('button');
     if (!b) return;
-    if (b.hasAttribute('data-identifier')) importByIdentifierModal(() => show(container));
+    if (b.hasAttribute('data-identifier')) importByIdentifierModal(() => { if (events === mountEvents) show(container); });
     if (b.dataset.import !== undefined) $('#fileInput').click();
-    if (b.dataset.editMeta) editPaperModal(b.dataset.editMeta, () => show(container));
+    if (b.dataset.editMeta) editPaperModal(b.dataset.editMeta, () => { if (events === mountEvents) show(container); });
     if (b.dataset.open) location.hash = '#/read/' + encodeURIComponent(b.dataset.open);
     if (b.dataset.review) location.hash = '#/review/' + encodeURIComponent(b.dataset.review);
     if (b.dataset.reveal !== undefined) {
@@ -352,7 +365,7 @@ export function show(container) {
       if (idx === -1) return;
       store.state.knowledge[idx] = applyRecall(store.state.knowledge[idx], b.dataset.ok === '1');
       store.save();
-      show(container);
+      if (events === mountEvents) show(container);
     }
-  };
+  });
 }

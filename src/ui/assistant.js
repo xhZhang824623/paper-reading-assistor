@@ -1,4 +1,5 @@
 import { createNotesPanel } from './notes-panel.js';
+import { listeners } from './controls.js';
 import { icon } from './icons.js';
 // Assistant panel: notes, structured paper review drawer, AI discussion thread, and paper concepts/vocab.
 import { store, reviewFor } from '../state/store.js';
@@ -33,7 +34,16 @@ export function mountAssistant(root, ctx) {
     destroyed: false,
   };
   let reviewAutosave = null;
-  const flushReview = () => { reviewAutosave?.flush(); reviewAutosave = null; };
+  const lifeEvents = listeners();
+  // Flush pending edits without releasing the debounced function while inputs remain mounted (fixes S1 & G1).
+  const flushPendingReview = () => { reviewAutosave?.flush?.(); };
+  // Flush AND release the debounced function only when unmounting or replacing the review inputs.
+  const destroyReviewAutosave = () => { reviewAutosave?.flush?.(); reviewAutosave = null; };
+  lifeEvents.on(window, 'pagehide', flushPendingReview);
+  lifeEvents.on(window, 'beforeunload', flushPendingReview);
+  lifeEvents.on(document, 'visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushPendingReview();
+  });
   const paper = () => ctx.paper;
   const canUsePageScope = () => !!(ctx.getCurrentPageContext && (!ctx.hasPageScope || ctx.hasPageScope()));
 
@@ -84,7 +94,7 @@ export function mountAssistant(root, ctx) {
   }
 
   function setTab(tab) {
-    if (state.tab === 'review' && tab !== 'review') flushReview();
+    if (state.tab === 'review' && tab !== 'review') destroyReviewAutosave();
     state.tab = tab;
     $('.assistant-foot', root).hidden = tab !== 'thread';
     $$('[data-tab]', root).forEach(b => {
@@ -111,7 +121,7 @@ export function mountAssistant(root, ctx) {
     if (state.destroyed) return;
     counts();
     const body = $('#assistantBody', root);
-    if (state.tab !== 'review') flushReview();
+    if (state.tab !== 'review') destroyReviewAutosave();
     if (state.tab === 'thread') renderThread(body);
     else if (state.tab === 'notes') panel.show();
     else if (state.tab === 'review') renderReviewDrawer(body);
@@ -120,7 +130,7 @@ export function mountAssistant(root, ctx) {
   }
 
   function renderReviewDrawer(body) {
-    flushReview();
+    destroyReviewAutosave();
     const p = paper();
     const r = reviewFor(p.id);
     const ev = paperEvidence(store.state, p.id);
@@ -191,7 +201,7 @@ export function mountAssistant(root, ctx) {
         seq++;
         dirty.add(key);
         if (hint) hint.textContent = '正在自动保存…';
-        reviewAutosave();
+        reviewAutosave?.();
       };
     }
   }
@@ -282,7 +292,9 @@ export function mountAssistant(root, ctx) {
     const glossaryEv = s.events.filter(e => e.paperId === paper().id && e.action === 'summarize' && !e.quote && ['done', 'demo'].includes(e.status) && parseGlossary(e.response).length).pop();
     const row = k => {
       const ev = k.sourceEventId ? s.events.find(e => e.id === k.sourceEventId) : null;
-      const page = (k.contexts && k.contexts[0] && k.contexts[0].page) || (ev && ev.anchor && ev.anchor.page) || null;
+      const ctxAnchor = k.contexts?.find(c => c.paperId === paper().id && c.anchor)?.anchor || null;
+      const page = (k.contexts && k.contexts[0] && k.contexts[0].page) || ctxAnchor?.page || (ev && ev.anchor && ev.anchor.page) || null;
+      const exact = !!((ev && ev.anchor) || ctxAnchor);
       return html`<div class="k-row" data-k="${k.id}">
         <div class="k-row-main">
           <div class="k-row-title"><b>${k.term}</b>${k.kind === 'word' && k.phonetic ? html`<span class="muted small">/${k.phonetic}/</span>` : ''}<span class="k-dot ${k.status}" title="${STATUS_LABELS[k.status]}"></span></div>
@@ -292,7 +304,7 @@ export function mountAssistant(root, ctx) {
         </div>
         <div class="k-row-actions">
           ${ev && ev.response ? html`<button class="k-link" data-show-k="${k.id}" title="查看它来自哪条回答">解释</button>` : ''}
-          ${(ev && ev.anchor) || page ? html`<button class="k-link" data-jump-k="${k.id}" title="回到原文位置">原文${page ? ' · ' + page : ''}</button>` : ''}
+          ${exact || page ? html`<button class="k-link" data-jump-k="${k.id}" title="${exact ? '回到原文精确位置' : `跳至第 ${page} 页`}">${exact ? `原文${page ? ' · ' + page : ''}` : `第 ${page} 页`}</button>` : ''}
           <button class="icon-btn" data-edit-k="${k.id}" title="编辑" aria-label="编辑">${icon('pen', 13)}</button>
         </div></div>`;
     };
@@ -309,13 +321,13 @@ export function mountAssistant(root, ctx) {
     if (!b) return;
     const s = store.state;
     if ('drawerExport' in b.dataset) {
-      flushReview();
+      flushPendingReview();
       const p = paper();
       download(reviewMarkdown(s, p.id), fileSafe(p.title) + '.md', 'text/markdown');
       return;
     }
     if ('drawerReviewed' in b.dataset) {
-      flushReview();
+      flushPendingReview();
       const p = paper();
       const r = reviewFor(p.id);
       r.savedAt = new Date().toISOString();
@@ -360,8 +372,10 @@ export function mountAssistant(root, ctx) {
     if (b.dataset.jumpK) {
       const k = s.knowledge.find(x => x.id === b.dataset.jumpK);
       const ev = k && s.events.find(x => x.id === k.sourceEventId);
+      const ctxAnchor = k && k.contexts?.find(c => c.paperId === paper().id && c.anchor)?.anchor;
       const page = k && k.contexts && k.contexts[0] && k.contexts[0].page;
       if (ev && ev.anchor && ctx.onJump) ctx.onJump(ev.anchor, ev.quote);
+      else if (ctxAnchor && ctx.onJump) ctx.onJump(ctxAnchor, k.term);
       else if (page && ctx.onJump) ctx.onJump({ kind: 'pdf', page, rects: [] }, k.term);
     }
     if (b.dataset.continue) {
@@ -390,12 +404,12 @@ export function mountAssistant(root, ctx) {
     if (b.dataset.del) {
       if (await confirmDialog({ title: '删除这条记录？', message: '回答和你的反馈都会删除。', confirmText: '删除', danger: true })) { s.events = s.events.filter(x => x.id !== b.dataset.del); store.save(); refresh(); }
     }
-    if (b.dataset.addK !== undefined) editKnowledgeModal(null, refresh, { paperId: paper().id });
-    if (b.dataset.editK) editKnowledgeModal(b.dataset.editK, refresh);
+    if (b.dataset.addK !== undefined) editKnowledgeModal(null, () => { if (!state.destroyed) refresh(); }, { paperId: paper().id });
+    if (b.dataset.editK) editKnowledgeModal(b.dataset.editK, () => { if (!state.destroyed) refresh(); });
   }
 
   function saveConcept(ev) {
-    editKnowledgeModal(null, refresh, { kind: 'concept', paperId: ev.paperId, term: conceptTerm(ev), meaning: extractDefinition(ev.response), sourceEventId: ev.id, sourceQuote: ev.quote || '' });
+    editKnowledgeModal(null, () => { if (!state.destroyed) refresh(); }, { kind: 'concept', paperId: ev.paperId, term: conceptTerm(ev), meaning: extractDefinition(ev.response), sourceEventId: ev.id, sourceQuote: ev.quote || '' });
   }
 
   function updateAskCtx() {
@@ -600,10 +614,11 @@ export function mountAssistant(root, ctx) {
     setTab,
     focusAsk,
     attachImage,
+    flushPending: flushPendingReview,
     updateContext() { updateAskCtx(); panel.updatePage(); },
     openNotes(kind) { ctx.onToggle(true); setTab('notes'); panel.reset(kind); },
     showEvent: id => reveal('thread', `[data-event="${id}"]`),
     showNote(id) { ctx.onToggle(true); setTab('notes'); return panel.reveal(id); },
-    destroy() { flushReview(); panel.destroy(); state.destroyed = true; for (const c of state.controllers.values()) c.abort(); },
+    destroy() { lifeEvents.dispose(); destroyReviewAutosave(); panel.destroy(); state.destroyed = true; for (const c of state.controllers.values()) c.abort(); },
   };
 }

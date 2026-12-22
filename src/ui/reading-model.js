@@ -38,6 +38,7 @@ export function paperJumpHref(paperId, target = null) {
   if (!target) return base;
   if (target.noteId) return `${base}/note/${encodeURIComponent(target.noteId)}`;
   if (target.eventId) return `${base}/event/${encodeURIComponent(target.eventId)}`;
+  if (target.knowledgeId) return `${base}/knowledge/${encodeURIComponent(target.knowledgeId)}`;
   if (target.page) return `${base}/page/${encodeURIComponent(target.page)}`;
   return base;
 }
@@ -168,8 +169,15 @@ export function knowledgeStream(state, { q = '', segment = 'all', termKind = '',
   for (const k of (state.knowledge || [])) {
     const paper = paperMap.get(k.paperId);
     const ev = k.sourceEventId ? (state.events || []).find(e => e.id === k.sourceEventId) : null;
-    const page = k.contexts?.[0]?.page || ev?.anchor?.page || null;
+    const ctxAnchor = k.contexts?.find(c => (!k.paperId || c.paperId === k.paperId) && c.anchor)?.anchor || null;
+    const hasPreciseAnchor = a => !!(a && ((Array.isArray(a.rects) && a.rects.length > 0) || a.kind === 'text'));
+    const exactAnchor = hasPreciseAnchor(ev?.anchor) || hasPreciseAnchor(ctxAnchor);
+    const page = k.contexts?.[0]?.page || ctxAnchor?.page || ev?.anchor?.page || null;
     const due = dueIds.has(k.id);
+    const jumpTarget = ev ? { eventId: ev.id }
+      : exactAnchor ? { knowledgeId: k.id }
+      : page ? { page }
+      : null;
     entries.push({
       streamKind: 'term',
       id: 'term:' + k.id,
@@ -177,10 +185,11 @@ export function knowledgeStream(state, { q = '', segment = 'all', termKind = '',
       paperId: k.paperId,
       paperTitle: paper?.title || '已删除的论文',
       page,
+      exactAnchor,
       due,
       knowledge: k,
       event: ev,
-      href: k.paperId ? paperJumpHref(k.paperId, ev ? { eventId: ev.id } : page ? { page } : null) : '#/knowledge',
+      href: k.paperId ? paperJumpHref(k.paperId, jumpTarget) : '#/knowledge',
       searchFields: [k.term, k.meaning, k.note, k.example, k.sourceQuote, paper?.title, ...(k.contexts || []).map(c => c.sentence)],
     });
   }

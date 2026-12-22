@@ -9,7 +9,7 @@ import { listeners, facets } from './controls.js';
 
 const defaults = { q: '', category: '', status: '', sort: 'recent', group: 'all' };
 const filters = { ...defaults };
-let scrollTop = 0, focusId = '', current, closeMenu, events, results;
+let scrollTop = 0, focusId = '', current, closeMenu, events, unsub, results;
 let returnOrder = [], displayed = [];
 try {
   const saved = JSON.parse(sessionStorage.getItem('paper.library'));
@@ -54,8 +54,6 @@ function refreshList(reset = false) {
   render($('#libResults'), resultsView(list, view, s.papers.length));
   if (reset) { current.scrollTop = 0; focusId = ''; }
 }
-
-store.subscribe(type => { if (type === 'metadata-enriched') refreshList(); });
 
 function resetFilters() {
   Object.assign(filters, defaults);
@@ -104,10 +102,10 @@ function onClick(e) {
   if (!b) return;
   const d = b.dataset;
   if ('clear' in d || 'reset' in d) resetFilters();
-  if ('identifier' in d) importByIdentifierModal(() => refreshList());
+  if ('identifier' in d) importByIdentifierModal(() => { if (current) refreshList(); });
   if ('import' in d) $('#fileInput').click();
   if ('exportBib' in d) download(papersToBibtex(results) + '\n', 'papers.bib', 'application/x-bibtex;charset=utf-8');
-  if (d.editRow) editPaperModal(d.editRow, () => refreshList());
+  if (d.editRow) editPaperModal(d.editRow, () => { if (current) refreshList(); });
   if (d.view) { store.state.layout.libraryView = d.view; store.save(); refreshList(); }
   if (d.facet) {
     filters.group = d.facet;
@@ -119,8 +117,13 @@ function onClick(e) {
 }
 
 export function show(container) {
+  destroy();
   current = container;
+  const mountContainer = container;
   events = listeners();
+  unsub = store.subscribe(type => {
+    if (type === 'metadata-enriched' && current === mountContainer) refreshList();
+  });
   render(container, libraryPage(filters));
   refreshList();
   container.scrollTop = scrollTop;
@@ -133,10 +136,12 @@ export function show(container) {
 }
 
 export function destroy() {
+  if (unsub) { unsub(); unsub = null; }
   if (!current) return;
   remember();
   closeMenu?.();
-  events.dispose();
+  events?.dispose();
+  events = null;
   current = results = null;
 }
 
@@ -176,9 +181,9 @@ function openMenu(anchor, paperId) {
     close();
     if (b.dataset.review) location.hash = '#/review/' + encodeURIComponent(paperId);
     if (b.hasAttribute('data-copy-bib')) await copyBibtex(p);
-    if (b.dataset.edit !== undefined) editPaperModal(paperId, () => refreshList());
-    if (b.dataset.noai !== undefined) { p.noAI = !p.noAI; store.save(); refreshList(); }
+    if (b.dataset.edit !== undefined) editPaperModal(paperId, () => { if (current) refreshList(); });
+    if (b.dataset.noai !== undefined) { p.noAI = !p.noAI; store.save(); if (current) refreshList(); }
     if (b.dataset.paste !== undefined) location.hash = '#/read/' + encodeURIComponent(paperId) + '/paste';
-    if (b.dataset.delete !== undefined) { await deletePaperFlow(paperId); refreshList(); }
+    if (b.dataset.delete !== undefined) { await deletePaperFlow(paperId); if (current) refreshList(); }
   };
 }

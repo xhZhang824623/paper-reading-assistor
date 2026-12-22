@@ -447,7 +447,7 @@ body.route-read .app {
 }
 
 /* Narrow Screens (< 900px): Slide-out Drawer Sidebar */
-@media (max-width: 899px) {
+@media (max-width: 899.98px) {
   .app,
   body.sidebar-collapsed .app {
     grid-template-columns: minmax(0, 1fr);

@@ -3,7 +3,7 @@ import { store, reviewFor } from '../state/store.js';
 import { KINDS, KIND_LABELS, STATUS_LABELS } from '../domain/knowledge.js';
 import { PAPER_STATUS, ACTION_NAMES, FEEDBACK, newEvent } from '../state/schema.js';
 import { $, $$, html, render, toast, download, debounce, fmtDateTime, markdownLite, relTime } from './dom.js';
-import { mobileNavButton, sidebarExpandButton } from './controls.js';
+import { listeners, mobileNavButton, sidebarExpandButton } from './controls.js';
 import { paperEvidence, formatDuration, sessionDurationMs } from '../domain/review.js';
 import { reviewMarkdown, fileSafe } from '../domain/export.js';
 import { anchorLabel } from '../domain/anchors.js';
@@ -16,16 +16,21 @@ import { renderSvgFigures } from './figures.js';
 
 const NOTION_URL = 'https://app.notion.com/p/3f709d6e364e812a9181c4dcd9fb4da0';
 let autosave = null;
+let events = null;
+let streamCtrl = null;
 
-function flushDraft() { autosave?.flush(); }
+function flushDraft() { autosave?.flush?.(); }
 export function destroy() {
-  window.removeEventListener('pagehide', flushDraft);
+  if (streamCtrl) { streamCtrl.abort(); streamCtrl = null; }
+  events?.dispose();
+  events = null;
   flushDraft();
   autosave = null;
 }
 
 export function show(container, { id }) {
   destroy();
+  const mountEvents = events = listeners();
   const s = store.state;
   const p = s.papers.find(x => x.id === id);
   if (!p) { render(container, html`<div class="page"><div class="empty">找不到这篇论文。<a href="#/library">回到论文库</a></div></div>`); return; }
@@ -110,7 +115,11 @@ export function show(container, { id }) {
       if (revision === sequence) hint.textContent = '草稿已存本机 ' + fmtDateTime(at);
     }, failed);
   }, 700);
-  window.addEventListener('pagehide', flushDraft);
+  mountEvents.on(window, 'pagehide', flushDraft);
+  mountEvents.on(window, 'beforeunload', flushDraft);
+  mountEvents.on(document, 'visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushDraft();
+  });
   for (const [key, node] of Object.entries(inputs)) {
     node.oninput = () => {
       sequence++;
@@ -136,25 +145,25 @@ export function show(container, { id }) {
     catch { toast('剪贴板不可用，请用「导出 Markdown」', { type: 'error' }); }
     window.open(NOTION_URL, '_blank', 'noopener');
   };
-  container.onclick = e => {
+  mountEvents.on(container, 'click', e => {
     const b = e.target.closest('button');
     if (!b) return;
-    if (b.dataset.addK) editKnowledgeModal(null, () => show(container, { id }), { kind: b.dataset.addK, paperId: id });
-    if (b.dataset.editK) editKnowledgeModal(b.dataset.editK, () => show(container, { id }));
-  };
-  $('#genAi').onclick = () => generateDraft(container, p, r, ev);
+    if (b.dataset.addK) editKnowledgeModal(null, () => { if (events === mountEvents) show(container, { id }); }, { kind: b.dataset.addK, paperId: id });
+    if (b.dataset.editK) editKnowledgeModal(b.dataset.editK, () => { if (events === mountEvents) show(container, { id }); });
+  });
+  $('#genAi').onclick = () => generateDraft(container, p, r, ev, mountEvents);
   renderMath(container);
   renderSvgFigures(container);
   renderDiagrams(container);
 }
 
-async function generateDraft(container, p, r, ev) {
+async function generateDraft(container, p, r, ev, mountEvents) {
   const s = store.state;
   const btn = $('#genAi');
   const out = $('#aiDraft');
   if (p.demo) {
     r.ai = { status: 'demo', generatedAt: new Date().toISOString(), model: 'demo', summary: '示例草稿（非模型生成）：本教学片段讨论医学图像分割中的域偏移。模型在源域表现好，不代表跨医院也好；扫描设备、患者群体和采集流程都可能改变数据分布。\n\n证据不足：示例没有实验结果，无法总结方法与发现。\n\n复习问题：\n1. 域偏移和 covariate shift 的区别是什么？\n2. 验证跨域性能需要什么样的实验设计？\n3. 图像外观变化一定导致分割性能下降吗？' };
-    store.save(); show(container, { id: p.id }); return;
+    store.save(); if (events === mountEvents) show(container, { id: p.id }); return;
   }
   if (p.noAI) { toast('这篇论文已设为不发送给 AI', { type: 'error' }); return; }
   if (!aiReady(s.settings)) { toast('AI 未配置，请先到设置页填入 API Key', { type: 'error' }); return; }
@@ -162,7 +171,10 @@ async function generateDraft(container, p, r, ev) {
   btn.disabled = true;
   render(out, html`<div class="md streaming-dot" id="aiDraftBody"></div>`);
   let buffer = '';
-  const result = await streamAnswer({ settings: s.settings, user: reviewDraftPrompt({ title: p.title, evidence: ev }), effort: s.settings.ai.effort, onDelta: t => { buffer += t; const el = $('#aiDraftBody'); if (el) { render(el, markdownLite(buffer)); renderMath(el); } } });
+  const ctrl = streamCtrl = new AbortController();
+  const result = await streamAnswer({ settings: s.settings, user: reviewDraftPrompt({ title: p.title, evidence: ev }), effort: s.settings.ai.effort, signal: ctrl.signal, onDelta: t => { if (events !== mountEvents) return; buffer += t; const el = $('#aiDraftBody'); if (el) { render(el, markdownLite(buffer)); renderMath(el); } } });
+  if (streamCtrl === ctrl) streamCtrl = null;
+  if (events !== mountEvents) return;
   btn.disabled = false;
   if (!result.ok) { toast('生成失败：' + result.error, { type: 'error' }); show(container, { id: p.id }); return; }
   r.ai = { status: 'done', generatedAt: new Date().toISOString(), model: result.model, provider: result.provider || '', summary: result.text };

@@ -131,9 +131,20 @@ export async function show(container, { id, sub = null, target = null }) {
       if (ev.anchor) jumpTo(ev.anchor, ev.quote);
     }
     history.replaceState(null, '', '#/read/' + encodeURIComponent(id));
+  } else if (intent === 'knowledge' && targetId) {
+    const k = store.state.knowledge.find(x => x.id === targetId && x.paperId === id);
+    if (k) {
+      const ev = k.sourceEventId ? store.state.events.find(e => e.id === k.sourceEventId) : null;
+      const ctxAnchor = k.contexts?.find(c => c.paperId === id && c.anchor)?.anchor || null;
+      const anchor = ev?.anchor || ctxAnchor;
+      const page = anchor?.page || k.contexts?.find(c => c.paperId === id && c.page)?.page || null;
+      if (anchor && (anchor.rects?.length || anchor.kind === 'text')) jumpTo(anchor, k.term);
+      else if (page && R.pdf) navigatePdf(Number(page), { recordHistory: true });
+    }
+    history.replaceState(null, '', '#/read/' + encodeURIComponent(id));
   } else if (intent === 'page' && targetId) {
     const pNum = Number(targetId);
-    if (Number.isInteger(pNum) && pNum >= 1 && R.pdf) navigatePdf(pNum);
+    if (Number.isInteger(pNum) && pNum >= 1 && R.pdf) navigatePdf(pNum, { recordHistory: true });
     history.replaceState(null, '', '#/read/' + encodeURIComponent(id));
   } else if (intent === 'paste' || location.hash.endsWith('/paste')) {
     pasteModal();
@@ -746,7 +757,17 @@ async function act(action, color = 'yellow') {
   if (action === 'english') {
     const term = (sel.quoteClean || sel.quote).replace(/\s+/g, ' ').trim().slice(0, 240);
     const sentence = sentenceAround(sel.context, term);
-    editKnowledgeModal(null, () => R && R.assistant.refresh(), { kind: isSingleWordTerm(term) ? 'word' : 'phrase', paperId: paper.id, term, sourceQuote: sentence && sentence !== term ? sentence : '', contexts: sentence && sentence !== term ? [{ paperId: paper.id, sentence, page: sel.anchor && sel.anchor.page || null, at: new Date().toISOString() }] : [] });
+    const ctxSentence = sentence || term;
+    const readerRef = R;
+    editKnowledgeModal(null, () => { if (R && R === readerRef) R.assistant.refresh(); }, {
+      kind: isSingleWordTerm(term) ? 'word' : 'phrase',
+      paperId: paper.id,
+      term,
+      sourceQuote: sentence && sentence !== term ? sentence : '',
+      contexts: (ctxSentence || sel.anchor?.page)
+        ? [{ paperId: paper.id, sentence: ctxSentence, page: sel.anchor?.page || null, anchor: sel.anchor || null, at: new Date().toISOString() }]
+        : [],
+    });
   }
 }
 
@@ -836,15 +857,30 @@ function aiTranslatePopover(sel) {
   });
   pop.querySelector('[data-close]').onclick = hidePopover;
   pop.querySelector('[data-english]').onclick = () => {
-    const term = (sel.quoteClean || sel.quote).slice(0, 240);
+    const term = (sel.quoteClean || sel.quote).replace(/\s+/g, ' ').trim().slice(0, 240);
     const meaning = current && ['done', 'demo'].includes(current.status) ? current.response.replace(/\*\*/g, '').split('\n')[0].replace(/^本句中的意思[：:]\s*/, '').slice(0, 200) : '';
+    const sentence = sentenceAround(sel.context, term);
     if (short) {
-      const r = addToVocab(store.state, { term, meaning, paperId: R.paper.id, sentence: sentenceAround(sel.context, term), page: sel.anchor && sel.anchor.page, sourceEventId: current ? current.id : null });
+      const r = addToVocab(store.state, { term, meaning, paperId: R.paper.id, sentence, page: sel.anchor && sel.anchor.page, sourceEventId: current ? current.id : null });
       store.save(); R.assistant.refresh();
       toast(r.created ? `「${term}」已加入生词本，明天开始复习` : `「${term}」已在生词本，补充了这条出处`, { type: 'ok' });
       return;
     }
-    hidePopover(); editKnowledgeModal(null, () => R && R.assistant.refresh(), { kind: 'phrase', paperId: R.paper.id, term, meaning, sourceQuote: sentenceAround(sel.context, term) || '', sourceEventId: current ? current.id : null });
+    const ctxSentence = sentence || term;
+    const readerRef = R;
+    const paperId = R.paper.id;
+    hidePopover();
+    editKnowledgeModal(null, () => { if (R && R === readerRef) R.assistant.refresh(); }, {
+      kind: 'phrase',
+      paperId,
+      term,
+      meaning,
+      sourceQuote: sentence && sentence !== term ? sentence : '',
+      sourceEventId: current ? current.id : null,
+      contexts: (ctxSentence || sel.anchor?.page)
+        ? [{ paperId, sentence: ctxSentence, page: sel.anchor?.page || null, anchor: sel.anchor || null, at: new Date().toISOString() }]
+        : [],
+    });
   };
   pop.querySelector('[data-explain]').onclick = () => { hidePopover(); R.assistant.runAction('explain', sel); };
 }
@@ -905,11 +941,11 @@ function updateBackButton() {
   render(back, prev ? html`↩ <span>${prev.page ? `第 ${prev.page} 页` : '返回原位'}</span>` : '');
 }
 
-function navigatePdf(page, { rect = null, yRatio = 0 } = {}) {
+function navigatePdf(page, { rect = null, yRatio = 0, recordHistory = false } = {}) {
   const pdf = R.pdf, doc = $('#doc');
   if (!pdf?.pages[page - 1]) { toast('找不到对应页面'); return; }
   if (R.sel) clearSelection();
-  if (pdf.current !== page || rect || yRatio) {
+  if (pdf.current !== page || rect || yRatio || recordHistory) {
     const point = pdf.readingPoint();
     R.history.push({ page: pdf.current, fraction: point?.fraction, scrollLeft: doc.scrollLeft });
     if (R.history.length > 60) R.history.shift();
@@ -1098,7 +1134,7 @@ function jumpTo(anchor, quote) {
   if (narrow.matches) toggleAssistant(false);
   if (anchor.kind === 'pdf') {
     if (R.view !== 'pdf') { toast('这条位置在 PDF 里，这篇论文现在没有 PDF'); return; }
-    navigatePdf(anchor.page, { rect: anchor.rects?.[0] });
+    navigatePdf(anchor.page, { rect: anchor.rects?.[0], recordHistory: true });
     for (const rect of anchor.rects?.slice(1) || []) flashRegion(anchor.page, rect);
     return;
   }
@@ -1272,7 +1308,10 @@ function wire() {
   const { on, dispose } = listeners();
   R.off.push(dispose);
   on(narrow, 'change', () => { R.drawerOpen = false; applyLayout(); });
-  on(window, 'pagehide', () => savePosition.flush(true));
+  on(window, 'pagehide', () => {
+    R?.assistant?.flushPending?.();
+    savePosition.flush(true);
+  });
   on(document, 'click', e => {
     if (!e.target.closest('#readMore summary')) $('#readMore').open = false;
   });

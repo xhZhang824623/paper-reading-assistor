@@ -2,7 +2,7 @@ import { INBOX } from '../state/legacy-observer.js';
 import { restorableNotes, restoreVariant } from '../state/legacy-inbox.js';
 import { store, KEY_STATIC, KEY_V2, KEY_KEYS_V2, KEY_META_V2, PENDING } from '../state/store.js';
 import { $, html, raw, render, toast, confirmDialog, download } from './dom.js';
-import { mobileNavButton, sidebarExpandButton } from './controls.js';
+import { listeners, mobileNavButton, sidebarExpandButton } from './controls.js';
 import { PROVIDERS, EFFORTS, aiReady, testConnection, providerConfig } from '../ai/adapter.js';
 import { AI_PROVIDERS, newPaper, uid } from '../state/schema.js';
 import { exportJSON, mergeImport, rememberRecords, knowledgeMarkdown } from '../domain/export.js';
@@ -11,8 +11,11 @@ import { dbRecovery } from '../state/db.js';
 import { applySettings } from '../main.js';
 
 let unsub = null;
+let events = null;
 
 export function destroy() {
+  events?.dispose();
+  events = null;
   if (unsub) {
     unsub();
     unsub = null;
@@ -63,6 +66,7 @@ function providerPanel(s, id) {
 
 export async function show(container) {
   destroy();
+  const mountEvents = events = listeners();
   const s = store.state;
   const ai = s.settings.ai;
   const isDropbox = store.storageMode === 'dropbox-local';
@@ -71,6 +75,7 @@ export async function show(container) {
 
   let storageLine = '';
   try { if (navigator.storage && navigator.storage.estimate) { const est = await navigator.storage.estimate(); storageLine = `浏览器已用约 ${(est.usage / 1048576).toFixed(1)} MB，配额约 ${(est.quota / 1073741824).toFixed(1)} GB`; } } catch {}
+  if (events !== mountEvents) return;
   const jsonSize = (JSON.stringify(s).length / 1024).toFixed(0);
 
   render(container, html`<div class="page">
@@ -208,7 +213,7 @@ export async function show(container) {
   }
 
   const readModel = sel => { const el = $(sel); if (!el) return ''; if (el.value !== '__custom__') return el.value.trim(); const custom = el.parentElement.querySelector('[data-custom-model]'); return custom ? custom.value.trim() : ''; };
-  page.addEventListener('change', e => {
+  mountEvents.on(page, 'change', e => {
     const sel = e.target.closest('[data-select-model]');
     if (!sel) return;
     const custom = sel.parentElement.querySelector('[data-custom-model]');
@@ -232,11 +237,12 @@ export async function show(container) {
     const r = store.save();
     if (!r.ok) return;
     try { await r.durable; } catch { return; }
+    if (events !== mountEvents) return;
     toast(aiReady(s.settings) ? `AI 已启用：${PROVIDERS[ai.provider].label} · ${providerConfig(s.settings).model}` : 'AI 设置已存本机（当前未启用或没有 Key）', { type: 'ok' });
     const top = container.scrollTop;
-    show(container).then(() => { container.scrollTop = top; });
+    show(container).then(() => { if (container.isConnected) container.scrollTop = top; });
   };
-  page.addEventListener('click', async e => {
+  mountEvents.on(page, 'click', async e => {
     const b = e.target.closest('button');
     if (!b) return;
     if (b.dataset.toggleKey) { const i = $(`[data-key="${b.dataset.toggleKey}"]`); i.type = i.type === 'password' ? 'text' : 'password'; b.textContent = i.type === 'password' ? '显示' : '隐藏'; }
@@ -337,17 +343,17 @@ export async function show(container) {
         added = result.added;
       }
       toast(`已恢复：论文 ${added.papers}，笔记 ${added.notes}，记录 ${added.events}，知识 ${added.knowledge}`, { type: 'ok', sticky: true });
-      show(container);
+      if (events === mountEvents) show(container);
     } catch (err) { toast('恢复失败：' + (err.message || '文件无法读取'), { type: 'error' }); }
   };
   const removeDemo = $('#removeDemo');
   if (removeDemo) removeDemo.onclick = async () => {
     const { deletePaperFlow } = await import('./paper-edit.js');
     const demo = s.papers.find(p => p.demo);
-    if (demo && await deletePaperFlow(demo.id)) show(container);
+    if (demo && await deletePaperFlow(demo.id) && events === mountEvents) show(container);
   };
   const restoreDemo = $('#restoreDemo');
-  if (restoreDemo) restoreDemo.onclick = () => { s.papers.push(newPaper(demoPaper())); s.settings.demoDismissed = false; store.save(); show(container); };
+  if (restoreDemo) restoreDemo.onclick = () => { s.papers.push(newPaper(demoPaper())); s.settings.demoDismissed = false; store.save(); if (events === mountEvents) show(container); };
   $('#wipeAll').onclick = async () => {
     const message = isDropbox
       ? `会清除这台浏览器中的本地缓存与 API Key（不会删除项目 ${dirDisplay} 目录中已同步的数据；如需彻底清空同步数据请手动清理 ${dirDisplay} 目录）。`

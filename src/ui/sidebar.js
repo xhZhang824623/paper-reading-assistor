@@ -4,17 +4,69 @@ import { $, $$, html, render } from './dom.js';
 import { dueItems, openQuestions } from '../domain/review.js';
 import { compactPaperTitle } from './reading-model.js';
 
-const mobileMedia = matchMedia('(max-width: 899px)');
+const mobileMedia = matchMedia('(max-width: 899.98px)');
+let lastDrawerTrigger = null;
 
-export function openMobileNav(open = true) {
+function sidebarFocusables() {
+  const sidebar = $('#sidebar');
+  if (!sidebar) return [];
+  return $$('a[href], button:not(:disabled), [tabindex]:not([tabindex="-1"])', sidebar)
+    .filter(el => !el.hidden && el.offsetParent !== null);
+}
+
+export function syncNavAccessibility() {
+  const sidebar = $('#sidebar');
+  const view = $('#view');
+  const toasts = $('#toasts');
+  if (!sidebar || !view) return;
+  const isReader = document.body.classList.contains('route-read');
+  if (isReader) {
+    sidebar.inert = true;
+    sidebar.setAttribute('aria-hidden', 'true');
+    view.inert = false;
+    if (toasts) toasts.inert = false;
+    return;
+  }
+  sidebar.removeAttribute('aria-hidden');
+  if (mobileMedia.matches) {
+    const open = document.body.classList.contains('nav-drawer-open');
+    sidebar.inert = !open;
+    view.inert = open;
+    if (toasts) toasts.inert = open;
+  } else {
+    sidebar.inert = false;
+    view.inert = false;
+    if (toasts) toasts.inert = false;
+  }
+}
+
+export function openMobileNav(open = true, opts = {}) {
+  const wasOpen = document.body.classList.contains('nav-drawer-open');
+  const sidebar = $('#sidebar');
+  const focusWasInSidebar = !!(sidebar && sidebar.contains(document.activeElement));
+  if (open && !wasOpen) {
+    lastDrawerTrigger = opts.trigger
+      || (document.activeElement instanceof HTMLElement && !sidebar?.contains(document.activeElement) ? document.activeElement : null);
+  }
   document.body.classList.toggle('nav-drawer-open', !!open);
   const shade = $('#navShade');
   if (shade) shade.hidden = !open;
+  syncNavAccessibility();
+  if (open && mobileMedia.matches && !document.body.classList.contains('route-read')) {
+    const first = $('#sideToggle', sidebar) || sidebarFocusables()[0];
+    first?.focus?.({ preventScroll: true });
+  } else if (!open && wasOpen && (opts.restoreFocus || focusWasInSidebar)) {
+    const target = (lastDrawerTrigger?.isConnected && !lastDrawerTrigger.closest('[inert]') ? lastDrawerTrigger : null)
+      || $('[data-nav-open]');
+    lastDrawerTrigger = null;
+    target?.focus?.({ preventScroll: true });
+  }
 }
 
 export function toggleSidebar() {
   if (mobileMedia.matches) {
-    openMobileNav(!document.body.classList.contains('nav-drawer-open'));
+    const opening = !document.body.classList.contains('nav-drawer-open');
+    openMobileNav(opening, { restoreFocus: !opening });
     return;
   }
   store.state.layout.sidebarCollapsed = !store.state.layout.sidebarCollapsed;
@@ -49,11 +101,12 @@ export function initSidebar() {
   };
 
   $('#sideToggle').onclick = () => toggleSidebar();
-  $('#navShade')?.addEventListener('click', () => openMobileNav(false));
+  $('#navShade')?.addEventListener('click', () => openMobileNav(false, { restoreFocus: true }));
 
   mobileMedia.addEventListener('change', () => {
     if (!mobileMedia.matches) openMobileNav(false);
     applySidebar();
+    syncNavAccessibility();
   });
 
   // Close mobile drawer when selecting a nav link; delegate expand/open buttons anywhere in #view
@@ -69,8 +122,9 @@ export function initSidebar() {
   });
 
   document.addEventListener('click', e => {
-    if (e.target.closest('[data-nav-open]')) {
-      openMobileNav(true);
+    const openBtn = e.target.closest('[data-nav-open]');
+    if (openBtn) {
+      openMobileNav(true, { trigger: openBtn });
     } else if (e.target.closest('[data-nav-expand]')) {
       store.state.layout.sidebarCollapsed = false;
       store.save();
@@ -85,9 +139,28 @@ export function initSidebar() {
       toggleSidebar();
       return;
     }
-    if (e.key === 'Escape' && document.body.classList.contains('nav-drawer-open')) {
-      e.preventDefault();
-      openMobileNav(false);
+    if (mobileMedia.matches && document.body.classList.contains('nav-drawer-open') && !$('#modal')?.open) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        openMobileNav(false, { restoreFocus: true });
+        return;
+      }
+      if (e.key === 'Tab') {
+        const items = sidebarFocusables();
+        if (!items.length) return;
+        const first = items[0];
+        const last = items[items.length - 1];
+        const activeEl = document.activeElement;
+        if (e.shiftKey) {
+          if (activeEl === first || !$('#sidebar')?.contains(activeEl)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (activeEl === last || !$('#sidebar')?.contains(activeEl)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     }
   });
 
@@ -108,6 +181,7 @@ export function applySidebar() {
     toggle.setAttribute('aria-expanded', String(!collapsed));
     toggle.title = collapsed ? '展开侧边栏 (Ctrl+\\)' : '收起侧边栏 (Ctrl+\\)';
   }
+  syncNavAccessibility();
 }
 
 export function updateSidebar(route = '', params = {}) {
@@ -184,4 +258,5 @@ export function updateSidebar(route = '', params = {}) {
     status.className = '';
     if (pill) pill.className = 'save-pill' + (syncing ? ' syncing' : '');
   }
+  syncNavAccessibility();
 }
