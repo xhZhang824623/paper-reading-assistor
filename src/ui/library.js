@@ -176,6 +176,6 @@ function openMenu(anchor, paperId) {
     if (b.dataset.edit !== undefined) editPaperModal(paperId, () => refreshList());
     if (b.dataset.noai !== undefined) { p.noAI = !p.noAI; store.save(); refreshList(); }
     if (b.dataset.paste !== undefined) location.hash = '#/read/' + paperId + '/paste';
-    if (b.dataset.delete !== undefined) { if (await deletePaperFlow(paperId)) refreshList(); }
+    if (b.dataset.delete !== undefined) { await deletePaperFlow(paperId); refreshList(); }
   };
 }

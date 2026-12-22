@@ -65,7 +65,7 @@ async function withStore(mode, fn, name = STORE) {
   try {
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(name, mode);
-      const store = tx.objectStore(name);
+      const store = tx.objectStore(Array.isArray(name) ? name[0] : name);
       let result;
       try { result = fn(store); } catch (err) { reject(err); return; }
       tx.oncomplete = () => resolve(typeof result === 'function' ? result() : result?.result);
@@ -331,7 +331,8 @@ export async function dbMigrateLocalFilesToServer(state, files = {}, migration =
 
 // Serialize concurrent static tabs with the IndexedDB transaction itself.
 // Advancing the old-page cursor without its rows would lose them on a crash.
-export async function dbUpdateStatic(update, entry, staged = []) {
+export async function dbUpdateStatic(update, entry, staged = [], files = null) {
+  let failure;
   return withStore('readwrite', s => {
     const read = s.get(APP_STATE_KEY);
     const meta = s.get(APP_STATE_META_KEY);
@@ -349,14 +350,28 @@ export async function dbUpdateStatic(update, entry, staged = []) {
           s.put(e, 'pending:' + e.writer);
         });
         next = update(read.result, cursor.result, retry);
+        // A single transaction serializes ownership, the file and its graph.
+        // add() also protects a pre-existing blob with missing metadata.
+        if (files?.create) {
+          const paper = next.state.papers.find(p => p.id === files.id);
+          if (!paper?.hasPdf || paper.hash !== files.hash) throw Error('PDF 关联已改变');
+          s.transaction.objectStore(STORE).add(files.create, files.id);
+        } else if (files?.remove) {
+          if (next.state.papers.some(p => p.id === files.id)) throw Error('论文仍在使用');
+          for (const name of [STORE, TEXTS, TRANSLATIONS]) s.transaction.objectStore(name).delete(files.id);
+          for (const id of files.thumbs) s.transaction.objectStore(THUMBS).delete(id);
+        }
         s.put(stateWithoutKeys(next.state), APP_STATE_KEY);
         s.put({savedAt: Date.now(), linked:false}, APP_STATE_META_KEY);
         if (next.cursor) s.put(next.cursor, 'legacy-v3');
         if (entry) s.put(entry, 'pending:' + entry.writer);
-      } catch {
+      } catch (err) {
+        failure = err;
         try { s.transaction.abort(); } catch { /* already aborted */ }
       }
     };
     return () => next.state;
-  }, APP_STATE);
+  }, files ? [APP_STATE, ...FILE_BUCKETS] : APP_STATE).catch(err => {
+    throw failure || err;
+  });
 }

@@ -112,17 +112,16 @@ function compatibleTitle(a, b, fileName = '') {
   return !a || !b || norm(a) === norm(b) || (norm(b) === stem && !!normalizeArxivId(fileName.replace(/\.pdf$/i, '')));
 }
 
-// Only update inferred fields if they haven't changed since the background request started.
-function missingMeta(paper, meta, inferred = null) {
+function missingMeta(paper, meta) {
   const patch = {};
   for (const key of ['title', 'authors', 'year', 'venue', 'abstract', 'url', 'primaryCategory', 'workType']) {
-    if (!meta[key] || (inferred && paper[key] !== inferred[key])) continue;
+    if (!meta[key]) continue;
     if (key === 'venue' && meta[key] === 'arXiv' && paper.venue) continue;
-    if (!paper[key] || inferred || (key === 'venue' && paper.venue === 'arXiv')) patch[key] = meta[key];
+    if (!paper[key] || (key === 'venue' && paper.venue === 'arXiv')) patch[key] = meta[key];
   }
   if (!paper.doi && meta.doi && !findExistingPaperByMeta(store.state.papers, { doi: meta.doi }, paper.id)) patch.doi = meta.doi;
   if (!paper.arxivId && meta.arxivId) patch.arxivId = meta.arxivId;
-  if (inferred ? paper.category === inferred.category : paper.category === '未分类') {
+  if (paper.category === '未分类') {
     const category = suggestCategory({ ...paper, ...patch });
     if (category !== '未分类') patch.category = category;
   }
@@ -143,39 +142,6 @@ export async function updatePaper(paper, patch) {
   return false;
 }
 
-async function enrichPaperSilently(paper, inferred) {
-  const parsed = parseIdentifier(paper.arxivId || paper.doi);
-  if (!parsed) return;
-  const { arxivId, doi } = paper;
-  try {
-    const meta = await fetchMetadata(parsed).catch(err => {
-      const fallback = parseIdentifier(doi);
-      if (!arxivId || fallback?.type !== 'doi') throw err;
-      return fetchMetadata(fallback);
-    });
-    const published = parseIdentifier(meta.doi || doi);
-    if (arxivId && published?.type === 'doi' && meta.venue === 'arXiv') {
-      const work = await fetchMetadata(published, AbortSignal.timeout(6000)).catch(() => null);
-      if (work?.venue) {
-        meta.venue = work.venue;
-        meta.workType = work.workType;
-        meta.year = work.year || meta.year;
-      }
-    }
-    if (!store.state.papers.includes(paper) || paper.arxivId !== arxivId || paper.doi !== doi) return;
-    if (!compatibleTitle(meta.title, paper.title, paper.fileName)) return;
-    const patch = missingMeta(paper, meta, inferred);
-    if (!Object.keys(patch).length || !await updatePaper(paper, patch)) return;
-    if (store.state.current.paperId === paper.id && typeof document !== 'undefined') {
-      const node = $('#rTitle')?.firstChild;
-      if (node?.nodeType === 3) node.nodeValue = paper.title;
-    }
-    store.notify('metadata-enriched', paper.id);
-  } catch {
-    // Metadata is optional. Local import and reading work completely offline.
-  }
-}
-
 // Create-only uploads may outlive a cancellation or an ambiguous response.
 // Never remove a shared object on an unconfirmed state write.
 async function saveImport(existing, meta, pdf, signal) {
@@ -185,20 +151,32 @@ async function saveImport(existing, meta, pdf, signal) {
     category, primaryCategory, workType, readerView: 'text',
   });
   const patch = existing ? missingMeta(paper, meta) : {};
+  const expected = existing && structuredClone(existing);
   if (pdf) {
     const { file, hash } = pdf;
     if (paper.hash && hash !== paper.hash) throw new Error('此记录已有其他版本，请导入原始 PDF 以保留标注位置');
     signal?.throwIfAborted();
-    await dbPut(paper.id, file, true);
+    if (store.storageMode === 'dropbox-local') await dbPut(paper.id, file, true);
     Object.assign(patch, { hasPdf: true, hash, fileName: file.name, size: file.size, readerView: 'pdf' });
   }
+  const visible = new Set(store.state.papers.map(p => p.id));
   await store.commit(s => {
     const target = s.papers.find(p => p.id === paper.id);
     if (existing && !target) throw new Error('原论文已移除');
+    if (existing && ['doi','arxivId','hash','hasPdf','title', ...Object.keys(patch)]
+      .some(key => target[key] !== expected[key])) {
+      throw Error('该论文或 PDF 已变更，已保留原文件，请重新加载核对');
+    }
     if (target?.hasPdf && target.hash !== pdf?.hash) throw new Error('已有 PDF，请重新加载');
+    if (!existing && (target || findExistingPaperByMeta(s.papers.filter(p => !visible.has(p.id)), meta))) {
+      throw Error('另一页面已导入相同编号，请重新加载核对 PDF');
+    }
+    if (pdf && s.papers.some(p => p.id !== paper.id && p.hash === pdf.hash)) {
+      throw Error('此 PDF 已在库中，请重新加载');
+    }
     if (!existing) s.papers.push({ ...paper, ...patch });
     else Object.assign(target, patch);
-  }, signal);
+  }, signal, {files: pdf && {id:paper.id, create:pdf.file, hash:pdf.hash}});
   return store.state.papers.find(p => p.id === paper.id);
 }
 
@@ -219,15 +197,14 @@ export async function importFiles(fileList, { open = true } = {}) {
       const meta = await readLocalPdfMeta(bytes, file.name);
       let existing = exact || findExistingPaperByMeta(store.state.papers, meta);
       if (existing && !exact && (existing.hasPdf || existing.hash || !compatibleTitle(existing.title, meta.title, file.name))) {
-        toast('编号相同但文件或标题不同，已保留原记录并单独导入');
+        // Keep distinct versions as separate records only when already visible.
         existing = null;
       }
       const paper = await saveImport(existing, meta, { file, hash });
       imported.push(paper);
       toast(`${existing ? '已关联 PDF 到' : '已导入'}「${paper.title}」`, { type: 'ok' });
-      if (!existing || !paper.authors || !paper.abstract || !paper.year || !paper.venue) {
-        enrichPaperSilently(paper, existing ? null : { ...paper });
-      }
+      // Local import never transmits extracted identifiers. Lookup is
+      // available explicitly from the metadata editor.
     } catch (err) {
       toast(`${file.name}：${err.message || '浏览器文件存储不可用'}`, { type: 'error' });
     }

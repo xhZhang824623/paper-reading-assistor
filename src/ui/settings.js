@@ -1,5 +1,5 @@
 import { INBOX } from '../state/legacy-observer.js';
-import { restorableNotes } from '../state/legacy-inbox.js';
+import { restorableNotes, restoreVariant } from '../state/legacy-inbox.js';
 import { store, KEY_STATIC, KEY_V2, KEY_KEYS_V2, KEY_META_V2, PENDING } from '../state/store.js';
 import { $, html, raw, render, toast, confirmDialog, download } from './dom.js';
 import { PROVIDERS, EFFORTS, aiReady, testConnection, providerConfig } from '../ai/adapter.js';
@@ -124,12 +124,7 @@ export async function show(container) {
           <input type="file" id="oldBackupFile" accept="application/json,.json" hidden>
           <span class="hint">请先从每个旧页分别导出 JSON，再逐份选择。仅补入已匹配论文的批注，同条差异保留供核对。</span>
         </div>` : ''}
-        ${restorableNotes(s).map(x => html`<details class="legacy-conflict">
-          <summary>旧版笔记冲突 · ${(x.oldPage || x.before).quote || '无摘录'}</summary>
-          <p>当前内容 · ${x.current ? x.current.text || '高亮' : '已删除'}</p>
-          <p>${x.oldPage ? '旧页内容' : '旧页删除前'} · ${(x.oldPage || x.before).text || '高亮'}</p>
-          <button class="btn" data-recover-legacy="${s.syncConflicts.indexOf(x)}">恢复为独立笔记</button>
-        </details>`)}
+        <div id="legacyPanel"></div>
         <input type="file" id="importFile" accept="application/json,.json" hidden>
         ${isDropbox ? html`<p class="hint">此处显示本地目录的读写状态。请在 Dropbox 客户端确认两台电脑同步完成后再重新加载，避免同时编辑。</p>` : ''}
         <p class="hint">JSON 备份包含阅读记录，不含 API Key 和 PDF。恢复时只添加缺少的记录，已有内容保持不变。可重新导入同一份 PDF 关联论文。</p>
@@ -147,10 +142,45 @@ export async function show(container) {
     </div>
   </div>`);
 
+  // Replace just the conflict list. Keep unsubmitted settings and focus.
+  const panel = $('#legacyPanel',container);
+  let serial = 0;
+  async function refreshConflicts() {
+    const token = ++serial;
+    let snapshot;
+    try { snapshot = await store.latestSnapshot(); }
+    catch { if (panel.isConnected) panel.textContent = '未读到最新记录，请核对保存状态'; return; }
+    if (token !== serial || !panel.isConnected) return;
+    const conflicts = snapshot.syncConflicts || [];
+    $('#exportConflicts',container).hidden = !conflicts.length;
+    const count = conflicts.length;
+    const texts = new Map(snapshot.notes.map(n => [n.id,n.text || '高亮']));
+    render(panel, html`<p class="hint">冲突记录 ${count} 条 · 笔记 ${snapshot.notes.length} 条</p>
+      ${restorableNotes(snapshot).map(x => html`<details class="legacy-conflict">
+          <summary>旧版笔记冲突 · ${(x.oldPage || x.before).quote || '无摘录'}</summary>
+          <p>当前内容 · ${texts.get((x.oldPage || x.before).id) || '已删除'}</p>
+          <p>${x.oldPage ? '旧页内容' : '旧页删除前'} · ${(x.oldPage || x.before).text || '高亮'}</p>
+          <button class="btn" data-recover-legacy="${conflicts.indexOf(x)}">恢复为独立笔记</button>
+        </details>`)}`);
+    for (const button of panel.querySelectorAll('[data-recover-legacy]')) {
+      const selection = conflicts[Number(button.dataset.recoverLegacy)];
+      button.onclick = async () => {
+        button.disabled = true;
+        let added;
+        try {
+          await store.commit(draft => { added = restoreVariant(draft, selection, uid()); }, undefined, {});
+          toast(added ? '已恢复为独立笔记，原记录保留' : '此版本已恢复，未重复添加');
+        } catch {
+          toast('未能确认恢复结果，请导出冲突记录后核对', {type:'error'});
+        }
+        await refreshConflicts();
+      };
+    }
+  }
+  refreshConflicts();
   unsub = store.subscribe(type => {
+    if (type === 'legacy-updated' || type === 'sync') refreshConflicts();
     if (type === 'save' || type === 'sync' || type === 'save-failed') {
-      const conflicts = $('#exportConflicts', container);
-      if (conflicts) conflicts.hidden = !s.syncConflicts?.length;
       const el = $('#syncStatusText', container);
       if (el) el.textContent = formatSyncStatus();
     }
@@ -182,7 +212,8 @@ export async function show(container) {
     ai.provider = $('#setProvider').value;
     ai.effort = $('#setEffort').value;
     for (const id of AI_PROVIDERS) {
-      ai.providers[id].apiKey = $(`[data-key="${id}"]`).value.trim();
+      const input = $(`[data-key="${id}"]`);
+      if (input.value !== input.defaultValue) ai.providers[id].apiKey = input.value.trim();
       ai.providers[id].model = readModel(`[data-model="${id}"]`);
       ai.providers[id].fastModel = readModel(`[data-fastmodel="${id}"]`);
       ai.providers[id].baseUrl = $(`[data-baseurl="${id}"]`).value.trim();
@@ -250,34 +281,25 @@ export async function show(container) {
       oldFile.value = '';
       if (!file) return;
       try {
-        await store.recoverOldNotes(JSON.parse(await file.text()));
-        await show(container);
-        toast('旧页批注已核对，原有笔记保留。请查看冲突记录。', {type:'ok'});
-      } catch {
-        toast('未确认恢复结果。请保留每份原件，核对论文与批注，稍后重试。', {type:'error'});
+        const {added,variants,unchanged} = await store.recoverOldNotes(JSON.parse(await file.text()));
+        await refreshConflicts();
+        toast(`旧页批注已核对。新增 ${added} 条，待核对 ${variants} 条，相同或已恢复跳过 ${unchanged} 条。`, {type:'ok'});
+      } catch (err) {
+        toast('未确认恢复结果。请保留每份原件。' + err.message, {type:'error'});
       }
     };
   }
-  for (const button of container.querySelectorAll('[data-recover-legacy]')) {
-    button.onclick = async () => {
-      button.disabled = true;
-      try {
-        await store.commit(draft => {
-          const conflict = draft.syncConflicts[Number(button.dataset.recoverLegacy)];
-          if (!restorableNotes(draft).includes(conflict)) return;
-          conflict.restoredId = uid();
-          draft.notes.push({ ...(conflict.oldPage || conflict.before), id: conflict.restoredId });
-        });
-        show(container);
-        toast('已恢复为独立笔记，原记录保留');
-      } catch {
-        button.disabled = false;
-        toast('未能保存恢复结果，请导出冲突记录后重试', {type:'error'});
-      }
-    };
+  async function exportLatest(conflictsOnly) {
+    try {
+      const latest = await store.latestSnapshot();
+      if (conflictsOnly) download(JSON.stringify(latest.syncConflicts || [], null, 2), 'conflicts.json', 'application/json');
+      else download(exportJSON(latest), 'paper-reading-backup-' + new Date().toISOString().slice(0, 10) + '.json', 'application/json');
+    } catch {
+      toast('无法确认最新记录，请检查保存状态后再导出', {type:'error'});
+    }
   }
-  $('#exportConflicts').onclick = () => download(JSON.stringify(s.syncConflicts, null, 2), 'conflicts.json', 'application/json');
-  $('#exportJson').onclick = () => download(exportJSON(s), 'paper-reading-backup-' + new Date().toISOString().slice(0, 10) + '.json', 'application/json');
+  $('#exportConflicts').onclick = () => exportLatest(true);
+  $('#exportJson').onclick = () => exportLatest(false);
   $('#exportKnowledge').onclick = () => download(knowledgeMarkdown(s), 'knowledge.md', 'text/markdown');
   $('#importJson').onclick = () => $('#importFile').click();
   $('#importFile').onchange = async e => {

@@ -1200,7 +1200,10 @@ function offerOldPosition(pdf, original) {
   };
   R.off.push(()=>control.remove());
   if (!Number.isFinite(R.paper.readerPos.fraction)) {
-    toast('已回到旧版第 ' + original.page + ' 页。若位置偏移，请恢复原窗口大小后点「旧页定位」。');
+    const tip = '若位置偏移，请恢复原窗口大小后点「旧页定位」。';
+    const notice = document.querySelector('#toasts .toast-legacy span');
+    if (notice && !notice.textContent.includes(tip)) notice.textContent += tip;
+    else if (!notice) toast(tip, {type:'legacy', sticky:true});
   }
 }
 

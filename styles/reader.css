@@ -328,3 +328,22 @@ body.route-read #toasts .toast-close { pointer-events: auto; }
   #selToolbar kbd { display: none; }
   #searchPanel { gap: 1px; }
 }
+
+/* Reserve space for migration notices instead of covering PDF lines. */
+body.route-read:has(.toast-legacy) { display: grid; grid-template-rows: minmax(0,1fr) auto; grid-template-columns: minmax(0,1fr); }
+body.route-read:has(.toast-legacy) .app { height: auto; min-height: 0; }
+body.route-read #toasts:has(.toast-legacy) {
+  position: static; transform: none; max-width: none; max-height: 23dvh;
+  overflow-y: auto; pointer-events: auto; gap: 1px;
+}
+body.route-read #toasts:has(.toast-legacy) .toast {
+  max-width: none; border-radius: 0; font-size: 13px; line-height: 1.45;
+  padding: 6px 12px; justify-content: center; box-shadow: none;
+}
+
+@container (max-width: 420px) {
+  .page-controls:has([data-old-point]) { grid-template-columns: auto 1fr; gap: 2px; }
+  .page-controls:has([data-old-point]) .pager { grid-row: 1; grid-column: 1 / -1; justify-self: center; gap: 6px; }
+  .page-controls:has([data-old-point]) .btn { min-height: 30px; padding: 2px 6px; }
+  .page-controls:has([data-old-point]) .icon-btn { width: 30px; height: 30px; }
+}

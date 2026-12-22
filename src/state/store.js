@@ -1,7 +1,7 @@
 // Persistence, Dropbox local-directory sync (`serve.py` -> `data/`), IndexedDB fallback,
 // and local-only API key isolation (`localStorage['paper-reading-keys-v2']`).
 import { stagedNotes, stageChanges, acknowledgeNotes, backupNotes } from './legacy-observer.js';
-import { consumeLegacy, observeNotes } from './legacy-inbox.js';
+import { consumeLegacy, observeNotes, recoverySummary } from './legacy-inbox.js';
 import { sha256Hex } from '../domain/sha256.js';
 import { reconcile, prepareMigration, remapMigration, applySnapshot } from './reconcile.js';
 import { emptyState, normalize, newPaper, uid } from './schema.js';
@@ -66,7 +66,7 @@ export function readLocalApiKeys() {
   }
 }
 
-export function writeLocalApiKeys(state) {
+export function writeLocalApiKeys(state, previous) {
   const ls = getLocalStorage();
   if (!ls) {
     if (Object.values(state.settings.ai.providers).some(p => p.apiKey)) throw new Error('浏览器无法保存本机密钥');
@@ -75,6 +75,14 @@ export function writeLocalApiKeys(state) {
   const keys = Object.fromEntries(Object.entries(state.settings.ai.providers).map(
     ([id, cfg]) => [id, { apiKey: String(cfg.apiKey || '') }],
   ));
+  if (previous) {
+    const stored = readLocalApiKeys();
+    // Unchanged password fields belong to the current local slot, not to
+    // the old settings form. Never copy a cleared value back from that form.
+    for (const [id, key] of Object.entries(keys)) {
+      if (previous[id] === key.apiKey) key.apiKey = stored?.[id]?.apiKey || '';
+    }
+  }
   const json = JSON.stringify(keys);
   const existing = ls.getItem(KEY_KEYS_V2);
   if (existing === json) return;
@@ -306,7 +314,7 @@ async function pendingEntries() {
 async function acknowledge(entry) {
   if (hasIndexedDB()) await dbAcknowledge(entry);
   const ls = getLocalStorage(), key = PENDING + entry.writer;
-  if (JSON.parse(ls?.getItem(key) || 'null')?.seq === entry.seq) ls.removeItem(key);
+  if (JSON.parse(ls?.getItem(key) || 'null')?.seq <= entry.seq) ls.removeItem(key);
 }
 
 // Unlinked snapshots from one browser are successive versions of one library.
@@ -584,18 +592,26 @@ export const store = {
 
   async recoverOldNotes(raw) {
     if (!this._staticBase || this._linked || this._staticError) throw Error('仅支持已完成升级的浏览器资料');
-    const rows = backupNotes(raw,this.state);
     await this.flush();
     const revision = this._revision;
-    const merged = await dbUpdateStatic((live,cursor) => observeNotes(live,cursor,rows,'backup'));
+    let summary;
+    const merged = await dbUpdateStatic((live,cursor) => {
+      const rows = backupNotes(raw,live);
+      const result = observeNotes(live,cursor,rows,'backup');
+      summary = recoverySummary(live,result.state,rows);
+      return result;
+    });
     if (revision !== this._revision) throw Error('已写入，请刷新核对正在编辑的内容');
     this._staticBase = structuredClone(merged);
     applySnapshot(this.state, mergeLocalApiKeys(merged));
+    this._rememberKeys();
     this.notify('sync');
+    return summary;
   },
 
   _rememberKeys() {
-    this._keys = JSON.stringify(Object.values(this.state.settings.ai.providers).map(p => p.apiKey));
+    this._keys = JSON.stringify(Object.fromEntries(
+      Object.entries(this.state.settings.ai.providers).map(([id,p]) => [id, p.apiKey || ''])));
   },
 
   _synced() {
@@ -728,7 +744,11 @@ export const store = {
       const previous = this._keys;
       this._rememberKeys();
       if (this._keys !== previous) {
-        try { writeLocalApiKeys(this.state); }
+        try {
+          writeLocalApiKeys(this.state, previous && JSON.parse(previous));
+          mergeLocalApiKeys(this.state);
+          this._rememberKeys();
+        }
         catch (err) { this._keys = previous; throw err; }
       }
       const entry = this._entry(stripApiKeys(this.state));
@@ -750,13 +770,80 @@ export const store = {
     } catch (err) { return this._failed(err); }
   },
 
+  get staticLibrary() {
+    return !!this._staticBase && !this._linked && this.storageMode === 'indexeddb';
+  },
+
+  async latestSnapshot() {
+    if (!this.staticLibrary) return this.state;
+    await this.flush();
+    const { state, linked } = await dbGetAppStateWithMeta();
+    if (!state || linked || this._staticError) throw Error('请先检查本机保存状态');
+    return state;
+  },
+
+  async refreshStatic() {
+    if (!this.staticLibrary || this.lastSaveError) return;
+    const revision = this._revision;
+    const current = await this.latestSnapshot();
+    if (this._revision !== revision) return;
+    this._staticBase = stripApiKeys(current);
+    applySnapshot(this.state, mergeLocalApiKeys(structuredClone(current)));
+    this._rememberKeys();
+    this.notify('sync');
+  },
+
+  // Execute a guarded operation against the committed graph. In particular
+  // do not prepare an unconfirmed deletion in the ordinary retry journal.
+  async _commitStatic(change, signal, files) {
+    if (this._staticError || this.lastSaveError) throw Error('请先核对上次保存结果');
+    const entry = this._entry(null);
+    const localBefore = stripApiKeys(this.state);
+    this._transaction = true;
+    try {
+      const pending = dbUpdateStatic(live => {
+        signal?.throwIfAborted();
+        if (!live || entry.seq !== this._revision) throw Error('资料有变动，请重新核对');
+        const draft = structuredClone(live);
+        change(draft);
+        entry.state = stateWithoutKeys(draft);
+        return {state:entry.state};
+      }, entry, [], files);
+      const write = pending.then(committed => {
+        // No LS replay of this operation, even if the previous ordinary
+        // journal survives until another tab retires our IndexedDB entry.
+        const ls = getLocalStorage(), key = PENDING + entry.writer;
+        try {
+          if (JSON.parse(ls?.getItem(key) || 'null')?.seq <= entry.seq) ls.removeItem(key);
+        } catch { /* IndexedDB owns the confirmed revision. */ }
+        this._staticBase = this._revision === entry.seq ? stripApiKeys(committed) : localBefore;
+        writeLocalFallbackCache(serializeState(committed), Date.now(), false, true);
+        if (this._revision === entry.seq) {
+          this._pending = entry;
+          applySnapshot(this.state, mergeLocalApiKeys(structuredClone(committed)));
+          this._rememberKeys();
+          this._synced();
+          this.notify('save');
+        }
+      });
+      this._idbWritePromise = write.catch(() => {});
+      await write;
+    } finally {
+      this._transaction = false;
+    }
+  },
+
   // Stage membership changes away from live objects. No background retry of
   // deletes: a stale precondition must be shown to the user for a fresh decision.
-  async commit(change, signal) {
+  async commit(change, signal, operation) {
     await this.flush();
     if (this._transaction || this._connecting) throw new Error('另一项保存尚未完成，请稍后重试');
     const remote = this.storageMode === 'dropbox-local';
     if (remote && (!this._remoteReady || this._pending)) throw new Error('请先完成同步');
+    if (operation && !remote) {
+      if (!this.staticLibrary) throw Error('本机资料尚未准备好');
+      return this._commitStatic(change, signal, operation.files);
+    }
     const before = stripApiKeys(this.state);
     const draft = structuredClone(before);
     change(draft);
@@ -908,6 +995,7 @@ if (typeof globalThis.addEventListener === 'function') {
       const merged = await dbUpdateStatic((live,cursor) =>
         observeNotes(live,cursor,batch.map(x=>x.row)));
       acknowledgeNotes(ls,batch);
+      store.notify('legacy-updated');
       if (merged.syncConflicts?.length > (store.state.syncConflicts?.length || 0))
         store.notify('legacy-conflict');
     } catch (error) {

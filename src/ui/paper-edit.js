@@ -28,7 +28,7 @@ export function editPaperModal(paperId, onSaved) {
       <div class="field"><label for="paperDOI">DOI</label><input class="input" id="paperDOI" name="doi" value="${p.doi}" placeholder="10.xxxx/xxxxx"></div>
       <div class="field"><label for="paperArxiv">arXiv ID</label><input class="input" id="paperArxiv" name="arxivId" value="${p.arxivId}" placeholder="2412.01234v2"></div>
       <div class="row full" style="margin-bottom:12px">
-        <div><button type="button" class="btn btn-sm" data-complete>按 DOI / arXiv 自动补全信息</button></div>
+        <div><button type="button" class="btn btn-sm" data-complete>联网补全 DOI / arXiv 信息</button><p class="hint">仅在点击时向 Crossref 或 arXiv 发送编号。导入本地 PDF 不会自动查询。</p></div>
         <span class="hint" role="status">可粘贴链接。请核对自动填入的结果后再保存。</span>
       </div>
       <div class="field full"><label for="paperAbstract">摘要（Abstract）</label><textarea id="paperAbstract" rows="3" name="abstract">${p.abstract}</textarea></div>
@@ -116,9 +116,21 @@ export function editPaperModal(paperId, onSaved) {
   };
 }
 
+// Capture exactly what the user is being asked to remove, including
+// changes that leave all displayed counts unchanged.
+export function paperScope(s, id) {
+  const rows = ['notes','events','knowledge','sessions'].map(k => s[k].filter(x => x.paperId === id));
+  const conflicts = s.syncConflicts?.filter(c => c.path === 'papers.' + id ||
+    Object.values(c).some(v => v?.paperId === id)) || [];
+  return JSON.stringify([s.papers.find(p => p.id === id), ...rows, s.reviews[id], conflicts],
+    (_,v) => v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map(k => [k,v[k]])) : v);
+}
+
 export async function deletePaperFlow(paperId) {
   const p = store.state.papers.find(x => x.id === paperId);
   if (!p) return false;
+  const confirmation = paperScope(store.state, paperId);
   const counts = {
     notes: store.state.notes.filter(n => n.paperId === paperId).length,
     events: store.state.events.filter(e => e.paperId === paperId).length,
@@ -132,8 +144,12 @@ export async function deletePaperFlow(paperId) {
   if (!ok) return false;
   const thumbs = store.state.events.filter(e => e.paperId === paperId && e.hasImage).map(e => e.id);
   let etag;
+  const local = store.storageMode !== 'dropbox-local';
   try {
     etag = await store.commit(s => {
+      if (paperScope(s,paperId) !== confirmation || paperScope(store.state,paperId) !== confirmation) {
+        throw Error('资料已变化，请重新核对后再删除');
+      }
       s.papers = s.papers.filter(x => x.id !== paperId);
       for (const name of ['notes','events','knowledge','sessions']) {
         s[name] = s[name].filter(x => x.paperId !== paperId);
@@ -141,14 +157,15 @@ export async function deletePaperFlow(paperId) {
       delete s.reviews[paperId];
       if (s.current.paperId === paperId) s.current.paperId = null;
       if (p.demo) s.settings.demoDismissed = true;
-    });
+    }, undefined, {files:{id:paperId,remove:true,thumbs}});
   } catch (error) {
-    toast('删除未确认，已保留文件。请重新加载后核对。' + error.message, {type:'error'});
+    if (local) await store.refreshStatic().catch(() => {});
+    toast('删除未确认，请核对最新资料。' + error.message, {type:'error'});
     return false;
   }
   try {
     if (store.state.papers.some(x => x.id === paperId)) throw new Error('仍有引用');
-    await dbDeletePaperFiles(paperId, etag, thumbs);
+    if (!local) await dbDeletePaperFiles(paperId, etag, thumbs);
     toast('已删除', { type: 'ok' });
   } catch {
     toast('记录已删除，文件清理未完成。请检查本地目录。', {type:'error'});
