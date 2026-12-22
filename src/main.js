@@ -2,7 +2,7 @@
 import { store } from './state/store.js';
 import { closeStaleSessions } from './domain/session.js';
 import { $, toast } from './ui/dom.js';
-import { initSidebar, updateSidebar, applySidebar } from './ui/sidebar.js';
+import { initSidebar, updateSidebar, applySidebar, openMobileNav } from './ui/sidebar.js';
 import { initImport } from './ui/import.js';
 import * as home from './ui/home.js';
 import * as library from './ui/library.js';
@@ -23,12 +23,21 @@ export function applySettings() {
 
 function parseHash() {
   const h = (location.hash || '#/home').replace(/^#\/?/, '');
-  const [name, id] = h.split('/');
-  return { name: views[name] ? name : 'home', params: { id: id ? decodeURIComponent(id) : null } };
+  const parts = h.split('/');
+  const [name, id, sub, target] = parts;
+  return {
+    name: views[name] ? name : 'home',
+    params: {
+      id: id ? decodeURIComponent(id) : null,
+      sub: sub ? decodeURIComponent(sub) : null,
+      target: target ? decodeURIComponent(target) : null,
+    },
+  };
 }
 
 async function route() {
   const { name, params } = parseHash();
+  openMobileNav(false);
   if (active && active.mod.destroy) { try { await active.mod.destroy(); } catch (err) { console.error(err); } }
   const container = $('#view');
   container.innerHTML = '';
@@ -56,10 +65,10 @@ async function boot() {
     toast(`存储初始化失败（${store.lastSaveError.message}）。请检查数据后刷新，修改前请先导出备份。`, { type: 'error' });
   }
   if (store.loadInfo.firstLegacy && !store.lastSaveError) {
-    toast('刷新前请在每个旧页分别导出 JSON，另存 PDF。在设置中逐份「找回旧页批注」。', {sticky:true,type:'legacy'});
+    toast('刷新前请在每个旧页分别导出 JSON，另存 PDF。在设置中逐份「找回旧页批注」。', { sticky: true, type: 'legacy' });
   }
   if (store.state.syncConflicts?.some(x => x.source === 'legacy-v3' && !x.restoredId)) {
-    toast('旧版记录有差异，请到设置核对、恢复笔记或导出冲突记录。', { sticky: true, type:'legacy' });
+    toast('旧版记录有差异，请到设置核对、恢复笔记或导出冲突记录。', { sticky: true, type: 'legacy' });
   }
   const fileConflict = () => toast('文件冲突：已保留目录版本。本机副本可在设置中选择“导出上次未确认的操作”找回。', { sticky: true });
   if (store.loadInfo.fileConflict) fileConflict();
@@ -68,7 +77,7 @@ async function boot() {
     if (type === 'legacy-failed' || type === 'legacy-conflict') {
       if (!legacyAlert?.isConnected) legacyAlert = toast(type === 'legacy-failed'
         ? '部分旧页批注未确认保存。刷新前请在每个旧页分别导出 JSON。'
-        : '发现旧页的不同版本。先分别导出旧页 JSON，再到新版设置核对冲突。', {sticky:true,type:'legacy'});
+        : '发现旧页的不同版本。先分别导出旧页 JSON，再到新版设置核对冲突。', { sticky: true, type: 'legacy' });
     }
     if (type === 'file-conflict') fileConflict();
     if (type === 'save-failed') {

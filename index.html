@@ -14,44 +14,62 @@
 </head>
 <body>
 <div class="app">
-  <aside class="sidebar" id="sidebar">
+  <aside class="sidebar" id="sidebar" aria-label="主导航">
     <div class="side-top">
-      <button class="icon-btn" id="sideToggle" title="收起 / 展开导航" aria-label="收起或展开导航">☰</button>
-      <span class="side-title">Paper Reading</span>
+      <a class="side-brand" href="#/home" title="Paper Reading 工作台">
+        <span class="brand-mark" id="brandMark" aria-hidden="true"></span>
+        <span class="side-title">Paper Reading</span>
+      </a>
+      <button class="icon-btn side-toggle" id="sideToggle" title="收起 / 展开侧边栏 (Ctrl+\)" aria-label="收起或展开导航"></button>
     </div>
-    <nav>
-      <a href="#/home" data-route="home"><span class="icon">⌂</span><span>首页</span></a>
-      <a href="#/library" data-route="library"><span class="icon">▤</span><span>论文库</span><em id="paperCount">0</em></a>
-      <a href="#/knowledge" data-route="knowledge"><span class="icon">✦</span><span>知识</span><em id="dueCount">0</em></a>
+    <nav class="side-nav" aria-label="工作区导航">
+      <a href="#/home" data-route="home"><span class="icon"></span><span class="nav-label">首页</span></a>
+      <a href="#/library" data-route="library"><span class="icon"></span><span class="nav-label">论文库</span><em id="paperCount">0</em></a>
+      <a href="#/knowledge" data-route="knowledge"><span class="icon"></span><span class="nav-label">知识</span><em id="dueCount">0</em></a>
     </nav>
-    <div class="side-section">
-      <small>最近阅读</small>
+    <div class="side-section" id="recentSection">
+      <div class="side-section-head">
+        <small>继续阅读</small>
+      </div>
       <div id="recentPapers"></div>
     </div>
     <div class="side-bottom">
-      <button class="btn btn-ghost" id="themeBtn"></button>
-      <button class="btn btn-primary" id="importBtn"><span class="icon">＋</span><span>导入 PDF</span></button>
-      <a href="#/settings" data-route="settings"><span class="icon">⚙</span><span>设置</span></a>
-      <div id="saveStatus"></div>
+      <a class="save-pill" href="#/settings" id="saveStatusLink" title="查看存储与备份设置">
+        <i class="save-dot" aria-hidden="true"></i>
+        <span id="saveStatus">仅在浏览器中保存</span>
+      </a>
+      <div class="side-tools">
+        <button class="btn side-import-btn" id="importBtn" title="导入本地 PDF"><span class="icon"></span><span class="nav-label">导入 PDF</span></button>
+        <button class="icon-btn" id="themeBtn" title="切换浅色 / 深色主题" aria-label="切换主题"></button>
+        <a class="icon-btn side-settings-link" href="#/settings" data-route="settings" title="设置与数据备份" aria-label="设置"><span class="icon"></span></a>
+      </div>
     </div>
   </aside>
+  <button class="nav-shade" id="navShade" hidden aria-label="收起导航抽屉" tabindex="-1"></button>
   <main id="view" tabindex="-1"></main>
 </div>
 <input type="file" id="fileInput" accept="application/pdf,.pdf" multiple hidden>
 <div id="selToolbar" hidden>
-  <button data-act="highlight">高亮<kbd>H</kbd></button>
   <span id="highlightColors" role="group" aria-label="按颜色高亮"></span>
-  <button data-act="note">写笔记<kbd>B</kbd></button>
+  <button data-act="highlight" title="高亮选区 (H)">高亮<kbd>H</kbd></button>
+  <button data-act="note" title="写笔记 (B)">写笔记<kbd>B</kbd></button>
+  <button data-act="question" title="记为待解疑问">提疑问</button>
+  <button data-act="copy" title="复制选中文字">复制</button>
   <span class="sep"></span>
-  <button data-act="translate">翻译<kbd>T</kbd></button>
-  <button data-act="explain">解释<kbd>E</kbd></button>
-  <button data-act="ask">提问<kbd>Q</kbd></button>
-  <button data-act="english">存表达</button>
+  <button data-act="translate" title="翻译 (T)">翻译<kbd>T</kbd></button>
+  <button data-act="explain" title="AI 解释 (E)">解释<kbd>E</kbd></button>
+  <button data-act="ask" title="针对选区提问 (Q)">提问<kbd>Q</kbd></button>
+  <button data-act="english" title="存入学术表达或生词本">存表达</button>
 </div>
 <div id="popover" hidden></div>
 <dialog id="modal"></dialog>
 <div id="toasts" aria-live="polite"></div>
-<div id="dropOverlay" hidden>松开以导入 PDF</div>
+<div id="dropOverlay" hidden>
+  <div class="drop-card">
+    <strong>松开以导入 PDF 文献</strong>
+    <span>自动计算 SHA-256 去重并提取首页题录</span>
+  </div>
+</div>
 <script type="module" src="src/main.js"></script>
 </body>
 </html>

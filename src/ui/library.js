@@ -24,6 +24,7 @@ try {
 } catch { /* The in-memory view remains usable without session storage. */ }
 
 function remember() {
+  if (!current) return;
   scrollTop = current.scrollTop;
   returnOrder = scrollTop > 0 && filters.sort === 'recent' ? displayed : [];
   try { sessionStorage.setItem('paper.library', JSON.stringify({ ...filters, scrollTop, focusId, order: returnOrder })); } catch {}
@@ -40,7 +41,7 @@ function refreshList(reset = false) {
   if (reset) returnOrder = [];
   if (returnOrder.length) {
     const rank = new Map(returnOrder.map((id, i) => [id, i]));
-    list.sort((a,b) => (rank.get(a.paper.id) ?? Infinity) - (rank.get(b.paper.id) ?? Infinity));
+    list.sort((a, b) => (rank.get(a.paper.id) ?? Infinity) - (rank.get(b.paper.id) ?? Infinity));
   }
   displayed = list.map(row => row.paper.id);
   results = list.map(row => row.paper).filter(p => !p.demo);
@@ -67,10 +68,11 @@ function resetFilters() {
 function onKey(e) {
   if (e.isComposing || e.ctrlKey || e.altKey || e.metaKey || $('#modal').open) return;
   const search = $('#libSearch');
+  if (!search) return;
   const inQuery = e.target === search;
   if (e.key === 'Escape') {
     if (inQuery) { e.preventDefault(); resetFilters(); }
-    else { $('#libMore').open = false; closeMenu?.(); }
+    else { if ($('#libMore')) $('#libMore').open = false; closeMenu?.(); }
     return;
   }
   if (e.target.closest('select, textarea, [contenteditable]')) return;
@@ -78,14 +80,14 @@ function onKey(e) {
   const links = $$('.entry-info h3 a', current);
   if (inQuery && e.key === 'Enter') { links[0]?.click(); return; }
   if (!inQuery && !links.includes(e.target)) return;
-  if (!['ArrowUp','ArrowDown'].includes(e.key)) return;
+  if (!['ArrowUp', 'ArrowDown'].includes(e.key)) return;
   e.preventDefault();
   const i = links.indexOf(e.target) + (e.key === 'ArrowUp' ? -1 : 1);
   (i < 0 ? search : links[i])?.focus();
 }
 
 function onChange(e) {
-  const key = {libStatus:'status', libCategory:'category', libSort:'sort'}[e.target.id];
+  const key = { libStatus: 'status', libCategory: 'category', libSort: 'sort' }[e.target.id];
   if (key) { filters[key] = e.target.value; refreshList(true); }
   if (e.target.dataset.status) {
     setPaperStatus(e.target.dataset.status, e.target.value);
@@ -95,7 +97,7 @@ function onChange(e) {
 }
 
 function onClick(e) {
-  if (!e.target.closest('#libMore summary')) $('#libMore').open = false;
+  if (!e.target.closest('#libMore summary') && $('#libMore')) $('#libMore').open = false;
   const item = e.target.closest('[data-id]');
   if (item) focusId = item.dataset.id;
   const b = e.target.closest('button');
@@ -105,13 +107,14 @@ function onClick(e) {
   if ('identifier' in d) importByIdentifierModal(() => refreshList());
   if ('import' in d) $('#fileInput').click();
   if ('exportBib' in d) download(papersToBibtex(results) + '\n', 'papers.bib', 'application/x-bibtex;charset=utf-8');
+  if (d.editRow) editPaperModal(d.editRow, () => refreshList());
   if (d.view) { store.state.layout.libraryView = d.view; store.save(); refreshList(); }
   if (d.facet) {
     filters.group = d.facet;
     refreshList(true);
-    $('#libGroups [aria-pressed=true]').focus({ preventScroll:true });
+    $('#libGroups [aria-pressed=true]')?.focus({ preventScroll: true });
   }
-  if (d.open) location.hash = '#/read/' + d.open;
+  if (d.open) location.hash = '#/read/' + encodeURIComponent(d.open);
   if (d.menu) openMenu(b, d.menu);
 }
 
@@ -121,7 +124,7 @@ export function show(container) {
   render(container, libraryPage(filters));
   refreshList();
   container.scrollTop = scrollTop;
-  if (focusId) $$('.library-entry').find(el => el.dataset.id === focusId)?.querySelector('h3 a')?.focus({ preventScroll:true });
+  if (focusId) $$('.library-entry').find(el => el.dataset.id === focusId)?.querySelector('h3 a')?.focus({ preventScroll: true });
   events.on($('#libSearch'), 'input', e => { filters.q = e.target.value; refreshList(true); });
   events.on(container, 'change', onChange);
   events.on(container, 'click', onClick);
@@ -171,11 +174,11 @@ function openMenu(anchor, paperId) {
     const b = e.target.closest('button');
     if (!b) return;
     close();
-    if (b.dataset.review) location.hash = '#/review/' + paperId;
+    if (b.dataset.review) location.hash = '#/review/' + encodeURIComponent(paperId);
     if (b.hasAttribute('data-copy-bib')) await copyBibtex(p);
     if (b.dataset.edit !== undefined) editPaperModal(paperId, () => refreshList());
     if (b.dataset.noai !== undefined) { p.noAI = !p.noAI; store.save(); refreshList(); }
-    if (b.dataset.paste !== undefined) location.hash = '#/read/' + paperId + '/paste';
+    if (b.dataset.paste !== undefined) location.hash = '#/read/' + encodeURIComponent(paperId) + '/paste';
     if (b.dataset.delete !== undefined) { await deletePaperFlow(paperId); refreshList(); }
   };
 }

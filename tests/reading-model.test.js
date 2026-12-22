@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { libraryResults, noteResults, placeTools } from '../src/ui/reading-model.js';
+import { libraryResults, noteResults, placeTools, isRawIdentifierTitle, compactPaperTitle, paperJumpHref, knowledgeStream } from '../src/ui/reading-model.js';
 
 const papers = [
   { id:'a', title:'Study 10', authors:'Li', year:'2024', category:'图像', status:'reading', tags:['MRI'], lastOpenedAt:'2026-06', createdAt:'2026-02' },
@@ -57,4 +57,44 @@ test('toolbar stays in the viewport above or below typical selections', () => {
       assert.ok(pos.top+70<=top || pos.top>=top+15);
     }
   }
+});
+
+test('raw identifier titles and compact sidebar truncation format unenriched filenames cleanly', () => {
+  assert.equal(isRawIdentifierTitle('s41586-026-11441-3', 's41586-026-11441-3.pdf'), true);
+  assert.equal(isRawIdentifierTitle('2412.01234v2'), true);
+  assert.equal(isRawIdentifierTitle('Domain Adaptation for Surgical Vision', 's41586-026-11441-3.pdf'), false);
+  assert.equal(isRawIdentifierTitle('手术机器人力反馈综述'), false);
+  const compact = compactPaperTitle('1-s2.0-S0092867424001234-main-supplement', 22);
+  assert.ok(compact.includes('…') && compact.length <= 22);
+  assert.equal(paperJumpHref('p-1', { noteId: 'n-2' }), '#/read/p-1/note/n-2');
+  assert.equal(paperJumpHref('p-1', { eventId: 'e-3' }), '#/read/p-1/event/e-3');
+  assert.equal(paperJumpHref('p-1', { page: 4 }), '#/read/p-1/page/4');
+});
+
+test('knowledgeStream unifies cross-paper questions, notes, highlights, reviews and terms', () => {
+  const state = {
+    papers: [
+      { id: 'p1', title: 'Surgical Diffusion Policy', authors: 'Chen et al.', status: 'reviewed' },
+      { id: 'p2', title: 's41586-026-11441-3', status: 'reading' },
+    ],
+    notes: [
+      { id: 'n1', paperId: 'p1', type: 'question', resolved: false, color: 'red', quote: 'Action chunking horizon', text: 'Why H=16 instead of 8?', anchor: { page: 3 }, at: '2026-12-20T10:00:00Z' },
+      { id: 'n2', paperId: 'p1', type: 'comment', color: 'blue', quote: 'Kinematic calibration', text: 'Matches our dVRK setup', anchor: { page: 4 }, at: '2026-12-21T10:00:00Z' },
+      { id: 'n3', paperId: 'p2', type: 'highlight', color: 'yellow', quote: 'Zero-shot generalization', text: '', anchor: { page: 2 }, at: '2026-12-19T10:00:00Z' },
+    ],
+    events: [
+      { id: 'e1', paperId: 'p2', feedback: 'unclear', question: 'How is drift compensated?', quote: 'Thermal drift', anchor: { page: 5 }, at: '2026-12-22T08:00:00Z' },
+    ],
+    reviews: {
+      p1: { savedAt: '2026-12-22T09:00:00Z', human: { summary: 'Diffusion policy for bimanual suturing.', takeaways: 'Use visuomotor chunking.', gaps: 'Latency on edge GPU.' } },
+    },
+    knowledge: [
+      { id: 'k1', paperId: 'p1', kind: 'concept', term: 'Action Chunking', meaning: 'Predicting sequence of future actions', status: 'learning', createdAt: '2026-12-18T10:00:00Z' },
+    ],
+  };
+  const all = knowledgeStream(state, { segment: 'all', dueIds: new Set(['k1']) });
+  assert.deepEqual(all.total, { all: 6, question: 2, comment: 1, highlight: 1, review: 1, term: 1 });
+  assert.equal(knowledgeStream(state, { segment: 'question' }).list.length, 2);
+  assert.equal(knowledgeStream(state, { segment: 'review', q: 'suturing' }).list[0].paperId, 'p1');
+  assert.equal(knowledgeStream(state, { segment: 'all', q: 'dVRK' }).list[0].id, 'note:n2');
 });

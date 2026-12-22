@@ -3,6 +3,7 @@ import { store, reviewFor } from '../state/store.js';
 import { KINDS, KIND_LABELS, STATUS_LABELS } from '../domain/knowledge.js';
 import { PAPER_STATUS, ACTION_NAMES, FEEDBACK, newEvent } from '../state/schema.js';
 import { $, $$, html, render, toast, download, debounce, fmtDateTime, markdownLite, relTime } from './dom.js';
+import { mobileNavButton, sidebarExpandButton } from './controls.js';
 import { paperEvidence, formatDuration, sessionDurationMs } from '../domain/review.js';
 import { reviewMarkdown, fileSafe } from '../domain/export.js';
 import { anchorLabel } from '../domain/anchors.js';
@@ -36,7 +37,7 @@ export function show(container, { id }) {
   const kItem = k => html`<div class="item"><div class="item-main"><div class="k-term">${k.term}${k.kind === 'word' && k.phonetic ? html` <span class="muted small" style="font-weight:400">/${k.phonetic}/</span>` : ''} <span class="badge ${k.status === 'known' ? 'badge-ok' : k.status === 'learning' ? 'badge-accent' : ''}">${STATUS_LABELS[k.status]}</span></div><div class="small">${k.meaning || html`<span class="muted">${k.kind === 'concept' ? '还没写定义' : '还没写释义'}</span>`}</div>${k.note ? html`<div class="small muted">我的理解：${k.note}</div>` : ''}${k.example ? html`<div class="small muted">例：${k.example}</div>` : ''}</div><div class="item-actions"><button class="icon-btn" data-edit-k="${k.id}" aria-label="编辑">✎</button></div></div>`;
 
   render(container, html`<div class="page">
-    <div class="page-head"><div><div class="row"><a href="#/library" class="small">论文库</a><span class="muted small">/</span><span class="small muted">复盘</span></div><h1 style="font-family:var(--font-article)">${p.title}</h1><p>${PAPER_STATUS[p.status]}${r.savedAt ? ` · 上次标记复盘 ${fmtDateTime(r.savedAt)}` : ''}${p.demo ? ' · 教学示例' : ''}</p></div>
+    <div class="page-head"><div class="page-title-group">${mobileNavButton()}${sidebarExpandButton()}<div><div class="row"><a href="#/library" class="small">论文库</a><span class="muted small">/</span><span class="small muted">复盘</span></div><h1 style="font-family:var(--font-article)">${p.title}</h1><p>${PAPER_STATUS[p.status]}${r.savedAt ? ` · 上次标记复盘 ${fmtDateTime(r.savedAt)}` : ''}${p.demo ? ' · 教学示例' : ''}</p></div></div>
       <div class="page-actions"><a class="btn" href="#/read/${p.id}">回到阅读</a><button class="btn" id="exportMd">导出 Markdown</button><button class="btn" id="copyNotion">复制并打开 Notion</button><button class="btn btn-primary" id="markReviewed">${p.status === 'reviewed' ? '已复盘 ✓' : '标记为已复盘'}</button></div></div>
     <div class="review-layout">
       <aside class="evidence">

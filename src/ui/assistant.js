@@ -1,29 +1,30 @@
 import { createNotesPanel } from './notes-panel.js';
 import { icon } from './icons.js';
-// Assistant panel: discussion thread, notes and knowledge for the current paper.
-import { store } from '../state/store.js';
-import { newEvent, ACTION_NAMES, FEEDBACK } from '../state/schema.js';
+// Assistant panel: notes, structured paper review drawer, AI discussion thread, and paper concepts/vocab.
+import { store, reviewFor } from '../state/store.js';
+import { newEvent, ACTION_NAMES, FEEDBACK, PAPER_STATUS } from '../state/schema.js';
 import { KINDS, KIND_LABELS, STATUS_LABELS, extractDefinition, parseGlossary, conceptTerm, findByTerm, isSingleWordTerm } from '../domain/knowledge.js';
 import { addToVocab } from '../domain/vocab.js';
 import { aiReady, streamAnswer } from '../ai/adapter.js';
 import { userPrompt, translatorPrompt, imagePrompt, PAGE_IMAGES_NOTE, isShortPhrase } from '../ai/prompts.js';
 import { dbPutThumb, dbGetThumb } from '../state/db.js';
 import { demoAnswer } from '../data/demo-paper.js';
-import { $, $$, html, render, markdownLite, fmtTime, toast, confirmDialog, relTime } from './dom.js';
+import { $, $$, html, render, markdownLite, fmtTime, fmtDateTime, toast, confirmDialog, debounce, download } from './dom.js';
 import { diagramMarkup, initDiagram } from './diagram.js';
 import { renderDiagrams } from './mermaid.js';
 import { renderSvgFigures } from './figures.js';
 import { renderMath } from './math.js';
-import { anchorLabel, dehyphenate } from '../domain/anchors.js';
+import { anchorLabel } from '../domain/anchors.js';
 import { editKnowledgeModal, explanationModal, glossaryModal, kindBadge } from './knowledge.js';
 import { touchSession, activeSession } from '../domain/session.js';
+import { paperEvidence } from '../domain/review.js';
+import { reviewMarkdown, fileSafe } from '../domain/export.js';
 
 const AI_ACTIONS = ['translate', 'explain', 'summarize', 'ask'];
 
 export function mountAssistant(root, ctx) {
   const state = {
     tab: 'notes',
-
     askContext: null,
     askScope: 'page',
     parent: null,
@@ -31,6 +32,8 @@ export function mountAssistant(root, ctx) {
     controllers: new Map(),
     destroyed: false,
   };
+  let reviewAutosave = null;
+  const flushReview = () => { reviewAutosave?.flush(); reviewAutosave = null; };
   const paper = () => ctx.paper;
   const canUsePageScope = () => !!(ctx.getCurrentPageContext && (!ctx.hasPageScope || ctx.hasPageScope()));
 
@@ -38,9 +41,10 @@ export function mountAssistant(root, ctx) {
     render(root, html`
       <div class="assistant-tabs">
         <button data-tab="notes">批注 <em id="cntNotes"></em></button>
+        <button data-tab="review">复盘 <em id="cntReview"></em></button>
         <button data-tab="thread">讨论 <em id="cntThread"></em></button>
-        <button data-tab="knowledge">知识 <em id="cntK"></em></button>
-        <button class="icon-btn" data-close title="收起侧栏" aria-label="收起侧栏">${icon('close')}</button>
+        <button data-tab="knowledge">术语 <em id="cntK"></em></button>
+        <button class="icon-btn" data-close title="收起侧栏" aria-label="收起侧栏">${icon('close', 15)}</button>
       </div>
       <div class="assistant-body" id="assistantBody"></div>
       <div class="assistant-foot">
@@ -80,13 +84,15 @@ export function mountAssistant(root, ctx) {
   }
 
   function setTab(tab) {
+    if (state.tab === 'review' && tab !== 'review') flushReview();
     state.tab = tab;
     $('.assistant-foot', root).hidden = tab !== 'thread';
     $$('[data-tab]', root).forEach(b => {
       b.classList.toggle('active', b.dataset.tab === tab);
       b.setAttribute('aria-pressed', String(b.dataset.tab === tab));
     });
-    $('#assistantRail span').textContent = tab === 'notes' ? '批注' : tab === 'thread' ? '讨论' : '知识';
+    const labels = { notes: '批注', review: '复盘', thread: '讨论', knowledge: '术语' };
+    if ($('#assistantRail span')) $('#assistantRail span').textContent = labels[tab] || '批注';
     refresh();
   }
 
@@ -95,16 +101,99 @@ export function mountAssistant(root, ctx) {
     $('#cntThread', root).textContent = store.state.events.filter(e => e.paperId === id && AI_ACTIONS.includes(e.action)).length || '';
     $('#cntNotes', root).textContent = store.state.notes.filter(n => n.paperId === id).length || '';
     $('#cntK', root).textContent = store.state.knowledge.filter(k => k.paperId === id).length || '';
+    const r = store.state.reviews?.[id];
+    const hasRev = !!(r && (r.human?.summary || r.human?.takeaways || r.human?.gaps || r.savedAt));
+    const revEl = $('#cntReview', root);
+    if (revEl) revEl.textContent = paper().status === 'reviewed' ? '✓' : hasRev ? '•' : '';
   }
 
   function refresh() {
     if (state.destroyed) return;
     counts();
     const body = $('#assistantBody', root);
+    if (state.tab !== 'review') flushReview();
     if (state.tab === 'thread') renderThread(body);
     else if (state.tab === 'notes') panel.show();
+    else if (state.tab === 'review') renderReviewDrawer(body);
     else renderKnowledge(body);
     if (ctx.onRefresh) { try { ctx.onRefresh(); } catch (err) { console.warn(err); } }
+  }
+
+  function renderReviewDrawer(body) {
+    flushReview();
+    const p = paper();
+    const r = reviewFor(p.id);
+    const ev = paperEvidence(store.state, p.id);
+    const openQ = ev.questions.filter(q => !q.resolved).length + ev.unclear.length;
+
+    render(body, html`<div class="drawer-review">
+      <div class="drawer-review-head">
+        <div class="row" style="gap:6px">
+          <span class="badge ${p.status === 'reviewed' ? 'badge-ok' : 'badge-accent'}">${PAPER_STATUS[p.status]}</span>
+          <span class="small muted tabular">高亮 ${ev.highlights.length} · 笔记 ${ev.comments.length}${openQ ? ` · 待解 ${openQ}` : ''}</span>
+        </div>
+        <a class="btn btn-ghost btn-sm" href="#/review/${encodeURIComponent(p.id)}" title="打开全屏复盘与 AI 草稿页">完整页 ${icon('external', 12)}</a>
+      </div>
+      <div class="autosave" id="drawerAutosave">${r.draftAt ? '草稿自动保存于 ' + fmtDateTime(r.draftAt) : '边读边记，输入后自动保存'}</div>
+      <div class="field">
+        <label for="drSummary">核心总结（问题 / 方法 / 证据 / 局限）</label>
+        <textarea id="drSummary" rows="4" placeholder="这篇论文解决什么问题？核心方法与关键实验证据是什么？">${r.human.summary}</textarea>
+      </div>
+      <div class="field">
+        <label for="drTakeaways">研究收获（与我课题的关联）</label>
+        <textarea id="drTakeaways" rows="3" placeholder="可借鉴的模块、baseline 对比或值得深挖的引文…">${r.human.takeaways}</textarea>
+      </div>
+      <div class="field">
+        <label for="drGaps">待解空白（尚未看透之处）</label>
+        <textarea id="drGaps" rows="3" placeholder="仍不确定的假设、公式推导或下次重读重点…">${r.human.gaps}</textarea>
+      </div>
+      <div class="drawer-review-actions">
+        <button type="button" class="btn btn-sm" data-drawer-export>导出 MD</button>
+        <button type="button" class="btn btn-sm btn-primary" data-drawer-reviewed>${p.status === 'reviewed' ? '已标记复盘 ✓' : '标记为已复盘'}</button>
+      </div>
+    </div>`);
+
+    const inputs = { summary: $('#drSummary', body), takeaways: $('#drTakeaways', body), gaps: $('#drGaps', body) };
+    const shown = Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value]));
+    const dirty = new Set();
+    const hint = $('#drawerAutosave', body);
+    let seq = 0;
+
+    reviewAutosave = debounce(() => {
+      const before = {};
+      const cur = reviewFor(p.id);
+      for (const key of dirty) {
+        if (!inputs[key]?.isConnected) continue;
+        const text = inputs[key].value;
+        if (text === shown[key]) continue;
+        before[key] = shown[key];
+        cur.human[key] = shown[key] = text;
+      }
+      dirty.clear();
+      if (!Object.keys(before).length) return;
+      const at = cur.draftAt = new Date().toISOString();
+      const rev = ++seq;
+      const res = store.save({ paperId: p.id, before });
+      counts();
+      if (!res.ok) {
+        if (rev === seq && hint?.isConnected) hint.textContent = '保存未确认，请先复制内容';
+      } else {
+        res.durable.then(() => {
+          if (rev === seq && hint?.isConnected) hint.textContent = '草稿已存本机 · ' + fmtDateTime(at);
+        }, () => {
+          if (rev === seq && hint?.isConnected) hint.textContent = '保存失败，请检查存储状态';
+        });
+      }
+    }, 650);
+
+    for (const [key, node] of Object.entries(inputs)) {
+      node.oninput = () => {
+        seq++;
+        dirty.add(key);
+        if (hint) hint.textContent = '正在自动保存…';
+        reviewAutosave();
+      };
+    }
   }
 
   // Bring a thread card or note card into view and flash it (used by the markers on the PDF).
@@ -204,11 +293,11 @@ export function mountAssistant(root, ctx) {
         <div class="k-row-actions">
           ${ev && ev.response ? html`<button class="k-link" data-show-k="${k.id}" title="查看它来自哪条回答">解释</button>` : ''}
           ${(ev && ev.anchor) || page ? html`<button class="k-link" data-jump-k="${k.id}" title="回到原文位置">原文${page ? ' · ' + page : ''}</button>` : ''}
-          <button class="icon-btn" data-edit-k="${k.id}" title="编辑" aria-label="编辑">✎</button>
+          <button class="icon-btn" data-edit-k="${k.id}" title="编辑" aria-label="编辑">${icon('pen', 13)}</button>
         </div></div>`;
     };
-    render(body, html`<div class="row-between" style="margin-bottom:8px"><span class="small muted">${items.length ? KINDS.filter(x => items.some(k => k.kind === x)).map(x => `${KIND_LABELS[x]} ${items.filter(k => k.kind === x).length}`).join(' · ') : '本篇还没有条目'}</span><span class="row" style="gap:4px">${glossaryEv ? html`<button class="btn btn-sm btn-ghost" data-glossary="${glossaryEv.id}" title="把导读回答里的术语表批量存为概念">导入术语表</button>` : ''}<button class="btn btn-sm" data-add-k>＋ 添加</button></span></div>
-      ${groups.length ? groups.map(g => html`<section class="k-group"><h4 class="k-group-head">${kindBadge(g.kind)}<span class="muted small">${g.items.length}</span></h4>${g.items.map(row)}</section>`) : html`<div class="empty">还没有条目。<br><span class="small">解释后点「存为概念」；查词后点「加入生词本」；选中好句子点「存表达」。</span></div>`}`);
+    render(body, html`<div class="row-between" style="margin-bottom:10px"><span class="small muted">${items.length ? KINDS.filter(x => items.some(k => k.kind === x)).map(x => `${KIND_LABELS[x]} ${items.filter(k => k.kind === x).length}`).join(' · ') : '本篇还没有术语条目'}</span><span class="row" style="gap:4px">${glossaryEv ? html`<button class="btn btn-sm btn-ghost" data-glossary="${glossaryEv.id}" title="把导读回答里的术语表批量存为概念">导入术语表</button>` : ''}<button class="btn btn-sm" data-add-k>＋ 添加</button></span></div>
+      ${groups.length ? groups.map(g => html`<section class="k-group"><h4 class="k-group-head">${kindBadge(g.kind)}<span class="muted small">${g.items.length}</span></h4>${g.items.map(row)}</section>`) : html`<div class="empty">还没有概念或词汇条目。<br><span class="small">解释后点「存为概念」；查词后点「加入生词本」；选中好句点「存表达」。</span></div>`}`);
   }
 
   async function onBodyClick(e) {
@@ -219,6 +308,27 @@ export function mountAssistant(root, ctx) {
     const b = e.target.closest('button');
     if (!b) return;
     const s = store.state;
+    if ('drawerExport' in b.dataset) {
+      flushReview();
+      const p = paper();
+      download(reviewMarkdown(s, p.id), fileSafe(p.title) + '.md', 'text/markdown');
+      return;
+    }
+    if ('drawerReviewed' in b.dataset) {
+      flushReview();
+      const p = paper();
+      const r = reviewFor(p.id);
+      r.savedAt = new Date().toISOString();
+      p.status = 'reviewed';
+      s.events.push(newEvent({ paperId: p.id, action: 'review_saved', scope: 'paper', response: '标记为已复盘' }));
+      const res = store.save();
+      if (res.ok) res.durable.then(() => toast('已标记为已复盘', { type: 'ok' })).catch(() => {});
+      if ($('#rTitle small')) {
+        $('#rTitle small').textContent = `${PAPER_STATUS[p.status]}${p.demo ? ' · 教学示例' : ''}${p.noAI ? ' · 不发 AI' : ''}`;
+      }
+      refresh();
+      return;
+    }
     if (b.dataset.fb) {
       const ev = s.events.find(x => x.id === b.dataset.event);
       if (!ev) return;
@@ -268,7 +378,6 @@ export function mountAssistant(root, ctx) {
       const ev = s.events.find(x => x.id === b.dataset.retry);
       if (ev) {
         const selection = ev.quote ? { quote: ev.quote, anchor: ev.anchor, context: ev.selectionContext || '' } : null;
-        // Before page scope existed, unquoted questions used the whole paper.
         const retryScope = ev.scope === 'page' ? 'page' : selection ? 'selection' : 'paper';
         s.events = s.events.filter(x => x.id !== ev.id);
         runAction(ev.action, selection, {
@@ -405,7 +514,6 @@ export function mountAssistant(root, ctx) {
     if (continuation) ev.question = '继续上一条被截断的回答';
     const needsText = continuation ? parent?.docChars : !images.length && !ev.quote && ['ask', 'summarize'].includes(action);
     if (needsText) {
-      // Never widen a page request when extraction fails or the PDF has no text layer.
       const pageOnly = usePageScope || (continuation && parent.scope === 'page');
       try {
         const d = pageOnly
@@ -439,7 +547,6 @@ export function mountAssistant(root, ctx) {
     if (images.length && imageMode) {
       user = imagePrompt({ mode: imageMode, title: p.title, page: imageAnchor ? imageAnchor.page : '', pageText, question });
     } else if (ev.scope === 'page') {
-      // The document argument of userPrompt explicitly describes an entire paper.
       user = document + '\n\n' + userPrompt({ action, title: p.title, question, parent, continuation });
     } else {
       user = userPrompt({ action, quote: ev.quote, context: sel?.context || '', title: p.title, question, parent, document, continuation });
@@ -497,6 +604,6 @@ export function mountAssistant(root, ctx) {
     openNotes(kind) { ctx.onToggle(true); setTab('notes'); panel.reset(kind); },
     showEvent: id => reveal('thread', `[data-event="${id}"]`),
     showNote(id) { ctx.onToggle(true); setTab('notes'); return panel.reveal(id); },
-    destroy() { panel.destroy(); state.destroyed = true; for (const c of state.controllers.values()) c.abort(); },
+    destroy() { flushReview(); panel.destroy(); state.destroyed = true; for (const c of state.controllers.values()) c.abort(); },
   };
 }

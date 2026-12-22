@@ -2,6 +2,7 @@ import { INBOX } from '../state/legacy-observer.js';
 import { restorableNotes, restoreVariant } from '../state/legacy-inbox.js';
 import { store, KEY_STATIC, KEY_V2, KEY_KEYS_V2, KEY_META_V2, PENDING } from '../state/store.js';
 import { $, html, raw, render, toast, confirmDialog, download } from './dom.js';
+import { mobileNavButton, sidebarExpandButton } from './controls.js';
 import { PROVIDERS, EFFORTS, aiReady, testConnection, providerConfig } from '../ai/adapter.js';
 import { AI_PROVIDERS, newPaper, uid } from '../state/schema.js';
 import { exportJSON, mergeImport, rememberRecords, knowledgeMarkdown } from '../domain/export.js';
@@ -73,7 +74,7 @@ export async function show(container) {
   const jsonSize = (JSON.stringify(s).length / 1024).toFixed(0);
 
   render(container, html`<div class="page">
-    <div class="page-head"><div><h1>设置</h1><p>${isDropbox ? `论文与阅读记录保存在本地目录。API Key 只保存在当前浏览器。` : '数据保存在当前浏览器的 IndexedDB 中。清除浏览器数据前，请先导出备份。'}</p></div></div>
+    <div class="page-head"><div class="page-title-group">${mobileNavButton()}${sidebarExpandButton()}<div><h1>设置</h1><p>${isDropbox ? `论文与阅读记录保存在本地目录。API Key 只保存在当前浏览器。` : '数据保存在当前浏览器的 IndexedDB 中。清除浏览器数据前，请先导出备份。'}</p></div></div></div>
     <div class="settings-grid">
       <section class="card"><h2>阅读</h2>
         <div class="form-grid">

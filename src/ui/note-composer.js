@@ -5,30 +5,31 @@ import { listeners } from './controls.js';
 // One modal per edit. Editing state, including the color, is staged until Save.
 // A draft survives an in-app back/forward navigation in the same tab.
 const drafts = new Map();
-export function composeNote({ paperId, note, selection, rect, save, close }) {
+export function composeNote({ paperId, note, selection, rect, initialType = 'comment', save, close }) {
   const host = $('#popover');
   const quote = note?.quote || selection?.quoteClean || selection?.quote || '';
   const key = JSON.stringify([paperId, note?.id || selection.anchor]);
-  const original = { text: note?.text || '', type: note?.type || 'comment', color: note?.color || 'yellow' };
+  const original = { text: note?.text || '', type: note?.type || initialType || 'comment', color: note?.color || 'yellow' };
   const draft = { ...original, ...drafts.get(key) };
   const events = listeners();
   host.hidden = false;
   host.classList.add('editing');
   render(host, html`<dialog id="composer" aria-labelledby="draftTitle">
-    <header><strong id="draftTitle">${note ? '编辑批注' : '写笔记'}</strong><span>${drafts.has(key) ? '已恢复本页草稿' : 'Ctrl / ⌘ + Enter 保存'}</span></header>
-    <blockquote>${quote.slice(0, 500)}</blockquote>
-    <textarea id="noteText" aria-label="批注内容" placeholder="记下想法，或留一个待解的问题…" autofocus>${draft.text}</textarea>
-    <div class="color-picker">${HIGHLIGHT_COLORS.map(c => html`<button data-color="${c.id}" class="color-choice" aria-pressed="${String(c.id === draft.color)}" title="${c.label}"><i class="hl-swatch ${c.id}"></i>${c.short}</button>`)}</div>
+    <header><strong id="draftTitle">${note ? '编辑批注' : draft.type === 'question' ? '提疑问' : '写笔记'}</strong><span>${drafts.has(key) ? '已恢复本页草稿' : 'Ctrl / ⌘ + Enter 保存'}</span></header>
+    <blockquote class="hl-bar-${draft.color}">${quote.slice(0, 500)}</blockquote>
+    <textarea id="noteText" aria-label="批注内容" placeholder="${draft.type === 'question' ? '记下这里没看懂的地方、推导疑问或待查假设…' : '记下想法、方法亮点，或留一个待解问题…'}" autofocus>${draft.text}</textarea>
+    <div class="color-picker">${HIGHLIGHT_COLORS.map(c => html`<button type="button" data-color="${c.id}" class="color-choice" aria-pressed="${String(c.id === draft.color)}" title="${c.label}"><i class="hl-swatch ${c.id}"></i>${c.short}</button>`)}</div>
     <div class="draft-actions">
-      <label><input type="checkbox" data-question ${draft.type === 'question' ? 'checked' : ''}> 标为疑问</label>
-      <button class="btn btn-ghost" data-cancel>取消</button>
-      <button class="btn btn-primary" data-save>保存</button>
+      <label class="checkbox"><input type="checkbox" data-question ${draft.type === 'question' ? 'checked' : ''}> 标为待解疑问</label>
+      <button type="button" class="btn btn-ghost btn-sm" data-cancel>取消</button>
+      <button type="button" class="btn btn-primary btn-sm" data-save>保存</button>
     </div>
-    <div class="discard" hidden>放弃未保存的修改？<button class="btn" data-keep>继续写</button><button class="btn" data-drop>放弃</button></div>
+    <div class="discard" hidden>放弃未保存的修改？<button type="button" class="btn btn-sm" data-keep>继续写</button><button type="button" class="btn btn-sm btn-danger" data-drop>放弃</button></div>
     <div role="status" class="draft-status"></div>
   </dialog>`);
   const dialog = $('#composer');
   const input = $('#noteText');
+  const quoteEl = $('blockquote', dialog);
   const prompt = $('.discard', dialog);
   const button = $('[data-save]', dialog);
   const status = $('.draft-status', dialog);
@@ -38,7 +39,11 @@ export function composeNote({ paperId, note, selection, rect, save, close }) {
     draft.text = input.value;
     draft.type = $('[data-question]', dialog).checked ? 'question' :
       note?.type === 'highlight' && !draft.text.trim() ? 'highlight' : 'comment';
-    if (Object.keys(original).some(k => draft[k] !== original[k])) drafts.set(key, draft);
+    if (!note) $('#draftTitle', dialog).textContent = draft.type === 'question' ? '提疑问' : '写笔记';
+    const modified = note
+      ? Object.keys(original).some(k => draft[k] !== original[k])
+      : (draft.text.trim().length > 0 || draft.color !== original.color || draft.type !== original.type);
+    if (modified) drafts.set(key, draft);
     else drafts.delete(key);
   }
   function dispose() {
@@ -78,7 +83,7 @@ export function composeNote({ paperId, note, selection, rect, save, close }) {
       drafts.delete(key);
       if (!dialog.isConnected) return;
       finish();
-      toast(note ? '笔记修改已存本机' : '笔记已存本机', { type:'ok' });
+      toast(note ? '笔记修改已存本机' : '笔记已存本机', { type: 'ok' });
     } catch {
       saving = false;
       button.textContent = '重试保存';
@@ -96,6 +101,7 @@ export function composeNote({ paperId, note, selection, rect, save, close }) {
     if (!b) return;
     if (b.dataset.color) {
       draft.color = b.dataset.color;
+      if (quoteEl) quoteEl.className = 'hl-bar-' + draft.color;
       for (const choice of $$('[data-color]', dialog)) choice.setAttribute('aria-pressed', String(choice === b));
       track();
     }

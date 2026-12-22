@@ -34,7 +34,7 @@ const narrow = matchMedia('(max-width: 960px)');
 const notesFor = id => store.state.notes.filter(n => n.paperId === id);
 const textOf = paper => paper.excerptText || (paper.demo ? DEMO_TEXT : '');
 
-export async function show(container, { id }) {
+export async function show(container, { id, sub = null, target = null }) {
   const paper = paperById(id);
   if (!paper) { render(container, html`<div class="page"><div class="empty">找不到这篇论文。<a href="#/library">回到论文库</a></div></div>`); return; }
   const s = store.state;
@@ -107,12 +107,37 @@ export async function show(container, { id }) {
   const reader = R;
   await showDoc();
   if (R !== reader) return;
-  const intent = location.hash.split('/')[3];
+  const parts = location.hash.split('/');
+  const intent = sub || (parts[3] ? decodeURIComponent(parts[3]) : '');
+  const targetId = target || (parts[4] ? decodeURIComponent(parts[4]) : '');
   if (intent === 'notes' || intent === 'questions') {
     R.assistant.openNotes(intent === 'questions' ? 'question' : 'all');
     history.replaceState(null, '', '#/read/' + encodeURIComponent(id));
+  } else if (intent === 'review') {
+    toggleAssistant(true);
+    R.assistant.setTab('review');
+    history.replaceState(null, '', '#/read/' + encodeURIComponent(id));
+  } else if (intent === 'note' && targetId) {
+    const note = store.state.notes.find(n => n.id === targetId && n.paperId === id);
+    if (note) {
+      if (!narrow.matches) R.assistant.showNote(note.id);
+      if (note.anchor) jumpTo(note.anchor, note.quote);
+    }
+    history.replaceState(null, '', '#/read/' + encodeURIComponent(id));
+  } else if (intent === 'event' && targetId) {
+    const ev = store.state.events.find(e => e.id === targetId && e.paperId === id);
+    if (ev) {
+      if (!narrow.matches) R.assistant.showEvent(ev.id);
+      if (ev.anchor) jumpTo(ev.anchor, ev.quote);
+    }
+    history.replaceState(null, '', '#/read/' + encodeURIComponent(id));
+  } else if (intent === 'page' && targetId) {
+    const pNum = Number(targetId);
+    if (Number.isInteger(pNum) && pNum >= 1 && R.pdf) navigatePdf(pNum);
+    history.replaceState(null, '', '#/read/' + encodeURIComponent(id));
+  } else if (intent === 'paste' || location.hash.endsWith('/paste')) {
+    pasteModal();
   }
-  if (location.hash.endsWith('/paste')) pasteModal();
 }
 
 export async function destroy() {
@@ -705,6 +730,19 @@ async function act(action, color = 'yellow') {
     return;
   }
   if (action === 'note') return editAnnotation({ selection: sel, rect: sel.bounding });
+  if (action === 'question') return editAnnotation({ selection: sel, rect: sel.bounding, initialType: 'question' });
+  if (action === 'copy') {
+    const text = (sel.quoteClean || sel.quote || '').trim();
+    clearSelection();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('已复制原文片段', { type: 'ok' });
+    } catch {
+      toast('浏览器未允许剪贴板写入');
+    }
+    return;
+  }
   if (action === 'english') {
     const term = (sel.quoteClean || sel.quote).replace(/\s+/g, ' ').trim().slice(0, 240);
     const sentence = sentenceAround(sel.context, term);
@@ -811,14 +849,14 @@ function aiTranslatePopover(sel) {
   pop.querySelector('[data-explain]').onclick = () => { hidePopover(); R.assistant.runAction('explain', sel); };
 }
 
-function editAnnotation({ note = null, selection = null, rect }) {
+function editAnnotation({ note = null, selection = null, rect, initialType = 'comment' }) {
   if (R.disposeEdit) return;
   hideToolbar();
   const reader = R;
   // Reuse the note after an unconfirmed save so retry cannot duplicate it.
   let target = note;
   R.disposeEdit = composeNote({
-    paperId: R.paper.id, note, selection, rect,
+    paperId: R.paper.id, note, selection, rect, initialType,
     save(patch) {
       if (!target) {
         const result = addNote(patch.type, selection, patch.text, patch.color);
@@ -1240,9 +1278,15 @@ function wire() {
   });
   $('#drawerShade').onclick = () => toggleAssistant(false);
   $('#editMeta').onclick = () => $('#rTitle').click();
-  for (const [act, glyph] of [['note', 'note'], ['highlight', 'highlight']]) {
+  const revTabBtn = $('#openReviewTab');
+  if (revTabBtn) revTabBtn.onclick = () => {
+    $('#readMore').open = false;
+    toggleAssistant(true);
+    R.assistant.setTab('review');
+  };
+  for (const [act, glyph] of [['note', 'note'], ['highlight', 'highlight'], ['question', 'question'], ['copy', 'copy']]) {
     const button = $('[data-act="' + act + '"]', $('#selToolbar'));
-    if (!button.querySelector('svg')) button.insertAdjacentHTML('afterbegin', String(icon(glyph, 15)) + ' ');
+    if (button && !button.querySelector('svg')) button.insertAdjacentHTML('afterbegin', String(icon(glyph, 14)) + ' ');
   }
   wireSelection(on);
   wireDocument(on);
@@ -1292,8 +1336,8 @@ function wirePanels() {
   $('#rTitle').onclick = () => editPaperModal(R.paper.id, p => {
     const t = $('#rTitle');
     if (!t) return;
-    t.title = p.title + ' · 编辑论文信息';
-    render(t, html`${p.title}<small>${PAPER_STATUS[p.status]}${p.demo ? ' · 教学示例' : ''}${p.noAI ? ' · 不发 AI' : ''}</small>`);
+    t.title = p.title + ' · 点击编辑题录信息';
+    render(t, html`<span class="r-title-text">${p.title}</span><small>${PAPER_STATUS[p.status]}${p.demo ? ' · 教学示例' : ''}${p.noAI ? ' · 不发 AI' : ''}</small>`);
   });
   $('#backBtn').onclick = navigateBack;
   $('#outlineBtn').onclick = () => setPanel($('#outlinePanel').hidden ? 'outline' : '');
