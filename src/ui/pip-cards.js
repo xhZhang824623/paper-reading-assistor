@@ -1,13 +1,17 @@
 // ④ 画中画（PiP）自由拖拽缩放磁吸悬浮钉卡层（Region Crop-to-PiP / Whole-Page Pin / Note Sticky / Review Sticky）
-// Pointer Events 60fps 自由拖拽 + 视口边界磁吸防拖丢 + 右下角无级缩放 + 迷你胶囊折叠 + 一键跳回原页锚点 + 复盘防丢稿自动保存。
+// Pointer Events 60fps 自由拖拽 + 视口边界磁吸防拖丢 + 右下角无级缩放 + 迷你胶囊折叠 + 一键跳回原页锚点 + 随笔与复盘防丢稿自动保存。
 
 import { store, reviewFor } from '../state/store.js';
 import { $, $$, html, render, toast, debounce, fmtDateTime } from './dom.js';
-import { icon } from './icons.js';
 import {
   readPipCards,
   writePipCards,
+  hasPersistedPipArtifacts,
   upsertPipCard,
+  removePipStateForPaper,
+  writePipNoteDraftRecord,
+  readAllPipNoteDraftRecords,
+  removePipNoteDraftRecord,
   clampAndSnapPipRect,
   shortPaperChipLabel,
 } from './v4-state.js';
@@ -17,6 +21,8 @@ import {
   markReviewDraftInFlight,
   acknowledgeReviewDraft,
   clearUnprotectedReviewDraft,
+  createImmediateSingleFlightCommitter,
+  registerReviewEditorFlusher,
 } from './review-draft.js';
 
 let cards = [];
@@ -25,20 +31,195 @@ let hooks = {
   onOpenSplit: null,
   onNotesMutated: null,
   getPdfForPaper: null,
+  onDismissOccludingSheet: null,
 };
 let initialized = false;
 let zCounter = 10;
+let pipHydrateSeq = 0;
 const zOrders = new Map();
-const activeReviewFlushers = new Map();
+
+// Active per-card controllers keyed by cardId: { paperId, flush, cancel, dispose }
+const activeCardControllers = new Map();
+// Unconfirmed note edits keyed by noteId: { cardId, paperId, noteId, text, base, inFlight, seq }
+const pendingNoteBuffers = new Map();
 
 function viewport() {
   return { width: window.innerWidth || 1440, height: window.innerHeight || 900 };
 }
 
-function flushAllPipReviews() {
-  for (const fn of activeReviewFlushers.values()) {
-    try { fn(); } catch {}
+function getCardById(cardId) {
+  return cards.find(c => c.id === cardId) || null;
+}
+
+function isVisibleBox(el) {
+  if (!el || el.hidden) return null;
+  const cs = getComputedStyle(el);
+  if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return null;
+  return r;
+}
+
+function computeVisibleDrawerInsets() {
+  const vw = window.innerWidth || 1440;
+  const vh = window.innerHeight || 900;
+  let leftInset = vw <= 720 ? 12 : 64;
+  let rightInset = 14;
+  let topInset = 76;
+
+  for (const sel of ['#outlinePanel', '#searchPanel']) {
+    const r = isVisibleBox($(sel));
+    if (r && r.left < vw * 0.5 && r.right < vw - 220) {
+      leftInset = Math.max(leftInset, Math.ceil(r.right + 14));
+    }
   }
+
+  for (const sel of ['#assistant', '#quickInspector', '#matrixVerifyDrawer']) {
+    const r = isVisibleBox($(sel));
+    if (r && r.right > vw * 0.5) {
+      const neededRight = Math.ceil(vw - r.left + 14);
+      if (vw - neededRight - leftInset >= 240) {
+        rightInset = Math.max(rightInset, neededRight);
+      } else {
+        hooks.onDismissOccludingSheet?.();
+      }
+    }
+  }
+
+  const trayRect = isVisibleBox($('#filmstripTray'));
+  const islandRect = isVisibleBox($('#dynamicIsland'));
+  if (trayRect && islandRect && islandRect.bottom + 10 < vh - 220) {
+    topInset = Math.max(topInset, Math.ceil(islandRect.bottom + 10));
+  }
+
+  return { leftInset, rightInset, topInset };
+}
+
+function flushCardController(cardId, disposeAfter = false) {
+  const ctrl = activeCardControllers.get(cardId);
+  if (!ctrl) return;
+  try { ctrl.flush?.(); } catch {}
+  if (disposeAfter) {
+    try { ctrl.dispose?.(); } catch {}
+    activeCardControllers.delete(cardId);
+  }
+}
+
+export function flushAllPipDrafts() {
+  for (const ctrl of [...activeCardControllers.values()]) {
+    try { ctrl.flush?.(); } catch {}
+  }
+  // Ensure any dirty note buffer whose DOM card was unmounted is still flushed to store
+  for (const [noteId, buf] of [...pendingNoteBuffers.entries()]) {
+    const target = store.state.notes?.find(n => n.id === noteId && n.paperId === buf.paperId);
+    if (!target) {
+      pendingNoteBuffers.delete(noteId);
+      removePipNoteDraftRecord(noteId);
+      continue;
+    }
+    if (target.text !== buf.text) {
+      const snapSeq = buf.seq;
+      const savedText = buf.text;
+      target.text = savedText;
+      if (target.type === 'highlight' && savedText.trim()) target.type = 'comment';
+      if (!buf.inFlight.includes(savedText)) buf.inFlight = [...buf.inFlight, savedText].slice(-4);
+      writePipNoteDraftRecord(noteId, {
+        v: 1, paperId: buf.paperId, noteId, text: savedText, base: buf.base, inFlight: buf.inFlight,
+        updatedAt: new Date().toISOString(),
+      });
+      const res = store.save();
+      hooks.onNotesMutated?.();
+      if (res?.ok && res.durable) {
+        res.durable.then(() => {
+          const cur = pendingNoteBuffers.get(noteId);
+          if (cur && cur.seq <= snapSeq) {
+            pendingNoteBuffers.delete(noteId);
+            removePipNoteDraftRecord(noteId);
+          }
+        }).catch(() => {});
+      }
+    }
+  }
+}
+
+function disposeAllCardControllers(flushFirst = true) {
+  for (const [id, ctrl] of [...activeCardControllers.entries()]) {
+    if (flushFirst) {
+      try { ctrl.flush?.(); } catch {}
+    } else {
+      try { ctrl.cancel?.(); } catch {}
+    }
+    try { ctrl.dispose?.(); } catch {}
+    activeCardControllers.delete(id);
+  }
+}
+
+export function hasUnconfirmedPipNoteDrafts() {
+  return pendingNoteBuffers.size > 0;
+}
+
+export async function reconcilePendingPipNoteDrafts(storeInstance, options = {}) {
+  if (!storeInstance?.state) return 0;
+  const drafts = readAllPipNoteDraftRecords(options);
+  if (!drafts.length) return 0;
+  const validPapers = new Set((storeInstance.state.papers || []).map(p => p.id));
+  let applied = 0;
+  for (const rec of drafts) {
+    if (!rec.paperId || !validPapers.has(rec.paperId)) {
+      removePipNoteDraftRecord(rec.noteId, options);
+      continue;
+    }
+    const note = (storeInstance.state.notes || []).find(n => n.id === rec.noteId && n.paperId === rec.paperId);
+    if (!note) {
+      removePipNoteDraftRecord(rec.noteId, options);
+      continue;
+    }
+    const draftText = String(rec.text ?? '');
+    const curText = String(note.text ?? '');
+    const baseText = rec.base !== undefined ? String(rec.base ?? '') : curText;
+    const inFlight = Array.isArray(rec.inFlight) ? rec.inFlight : [];
+    if (curText === draftText) {
+      removePipNoteDraftRecord(rec.noteId, options);
+      continue;
+    }
+    if (curText === baseText || inFlight.includes(curText)) {
+      note.text = draftText;
+      if (note.type === 'highlight' && draftText.trim()) note.type = 'comment';
+      applied++;
+    }
+    removePipNoteDraftRecord(rec.noteId, options);
+  }
+  if (applied > 0) {
+    const res = storeInstance.save();
+    if (res?.ok && res.durable) await res.durable;
+  }
+  return applied;
+}
+
+export function purgePipCardsForPaper(paperId) {
+  if (!paperId) return;
+  pipHydrateSeq++;
+  for (const [id, ctrl] of [...activeCardControllers.entries()]) {
+    if (ctrl.paperId === paperId) {
+      try { ctrl.cancel?.(); } catch {}
+      try { ctrl.dispose?.(); } catch {}
+      activeCardControllers.delete(id);
+    }
+  }
+  for (const [noteId, buf] of [...pendingNoteBuffers.entries()]) {
+    if (buf.paperId === paperId) {
+      pendingNoteBuffers.delete(noteId);
+      removePipNoteDraftRecord(noteId);
+    }
+  }
+  for (const c of cards) {
+    if (c.paperId === paperId) zOrders.delete(c.id);
+  }
+  cards = cards.filter(c => c.paperId !== paperId);
+  removePipStateForPaper(paperId);
+  writePipCards(cards);
+  renderPipLayer();
+  hooks.onNotesMutated?.();
 }
 
 export function initPipLayer(options = {}) {
@@ -52,13 +233,15 @@ export function initPipLayer(options = {}) {
     window.addEventListener('resize', debounce(() => {
       if (!cards.length) return;
       const vp = viewport();
-      cards = cards.map(c => ({ ...c, ...clampAndSnapPipRect(c, vp, { snap: false }) }));
+      for (const c of cards) {
+        Object.assign(c, clampAndSnapPipRect(c, vp, { snap: false }));
+      }
       writePipCards(cards);
       syncPipGeometryOnly();
     }, 120));
-    window.addEventListener('pagehide', flushAllPipReviews);
+    window.addEventListener('pagehide', flushAllPipDrafts);
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') flushAllPipReviews();
+      if (document.visibilityState === 'hidden') flushAllPipDrafts();
     });
   }
   renderPipLayer();
@@ -82,6 +265,7 @@ export function getPinnedRegionsForPage(paperId, pageNum) {
 
 export function pinRegionCrop({ paper, page, rect, imageDataUrl, caption = '' }) {
   if (!paper) return null;
+  flushAllPipDrafts();
   const pageTag = `P.${String(page || 1).padStart(2, '0')}`;
   const title = caption
     ? `画中画钉图 · ${caption} (来自 ${pageTag})`
@@ -94,8 +278,9 @@ export function pinRegionCrop({ paper, page, rect, imageDataUrl, caption = '' })
     page: page || 1,
     rect,
     caption,
+    autoCaption: caption,
     imageDataUrl: imageDataUrl || '',
-  }, viewport());
+  }, viewport(), computeVisibleDrawerInsets());
   cards = res.cards;
   zOrders.set(res.active.id, ++zCounter);
   renderPipLayer();
@@ -105,8 +290,9 @@ export function pinRegionCrop({ paper, page, rect, imageDataUrl, caption = '' })
   return res.active;
 }
 
-export function pinWholePage({ paper, page, imageDataUrl = '', sectionLabel = '' }) {
+export function pinWholePage({ paper, page, imageDataUrl = '', sectionLabel = '', rect = null }) {
   if (!paper) return null;
+  flushAllPipDrafts();
   const pageTag = `P.${String(page || 1).padStart(2, '0')}`;
   const title = `整页对照 · ${sectionLabel ? sectionLabel + ' · ' : ''}${pageTag}`;
   const res = upsertPipCard(cards, {
@@ -115,10 +301,11 @@ export function pinWholePage({ paper, page, imageDataUrl = '', sectionLabel = ''
     paperTitle: paper.title,
     title,
     page: page || 1,
-    rect: { x: 0, y: 0, w: 1, h: 1 },
+    rect: rect || { x: 0, y: 0, w: 1, h: 1 },
     caption: sectionLabel,
+    autoCaption: sectionLabel,
     imageDataUrl,
-  }, viewport());
+  }, viewport(), computeVisibleDrawerInsets());
   cards = res.cards;
   zOrders.set(res.active.id, ++zCounter);
   renderPipLayer();
@@ -129,6 +316,7 @@ export function pinWholePage({ paper, page, imageDataUrl = '', sectionLabel = ''
 
 export function pinNoteCard({ paper, note }) {
   if (!paper || !note) return null;
+  flushAllPipDrafts();
   const page = note.anchor?.page || paper.readerPos?.page || 1;
   const pageTag = `P.${String(page).padStart(2, '0')}`;
   const kindTitle = note.type === 'question' ? '待解疑问便签' : '悬浮随笔便签';
@@ -141,7 +329,7 @@ export function pinNoteCard({ paper, note }) {
     rect: note.anchor?.rects?.[0] || null,
     noteId: note.id,
     quote: note.quote || '',
-  }, viewport());
+  }, viewport(), computeVisibleDrawerInsets());
   cards = res.cards;
   zOrders.set(res.active.id, ++zCounter);
   renderPipLayer();
@@ -152,6 +340,7 @@ export function pinNoteCard({ paper, note }) {
 
 export function pinReviewCard({ paper }) {
   if (!paper) return null;
+  flushAllPipDrafts();
   const page = paper.readerPos?.page || 1;
   const res = upsertPipCard(cards, {
     kind: 'review',
@@ -159,7 +348,7 @@ export function pinReviewCard({ paper }) {
     paperTitle: paper.title,
     title: `精读复盘悬浮卡 · ${shortPaperChipLabel(paper, 18)}`,
     page,
-  }, viewport());
+  }, viewport(), computeVisibleDrawerInsets());
   cards = res.cards;
   zOrders.set(res.active.id, ++zCounter);
   renderPipLayer();
@@ -168,11 +357,8 @@ export function pinReviewCard({ paper }) {
 }
 
 export function closePipCard(cardId) {
-  const flusher = activeReviewFlushers.get(cardId);
-  if (flusher) {
-    try { flusher(); } catch {}
-    activeReviewFlushers.delete(cardId);
-  }
+  flushCardController(cardId, true);
+  zOrders.delete(cardId);
   cards = cards.filter(c => c.id !== cardId);
   writePipCards(cards);
   renderPipLayer();
@@ -180,8 +366,7 @@ export function closePipCard(cardId) {
 }
 
 export function resetPipLayer() {
-  flushAllPipReviews();
-  activeReviewFlushers.clear();
+  disposeAllCardControllers(true);
   cards = [];
   writePipCards([]);
   renderPipLayer();
@@ -208,18 +393,27 @@ function syncPipGeometryOnly() {
 }
 
 async function hydrateMissingCropImages(host) {
-  for (const c of cards) {
-    if (!['crop', 'page'].includes(c.kind) || c.imageDataUrl) continue;
-    const pdf = hooks.getPdfForPaper?.(c.paperId);
-    if (!pdf || !c.page) continue;
+  const mySeq = pipHydrateSeq;
+  for (const snapshot of [...cards]) {
+    if (!['crop', 'page'].includes(snapshot.kind) || snapshot.imageDataUrl) continue;
+    const cardId = snapshot.id;
+    const paperId = snapshot.paperId;
+    const pageNum = snapshot.page;
+    const rect = snapshot.rect;
+    const kind = snapshot.kind;
+    const pdf = hooks.getPdfForPaper?.(paperId);
+    if (!pdf || pdf.destroyed || !pageNum) continue;
     try {
-      const url = c.kind === 'page'
-        ? await pdf.renderPageImage(c.page, { maxWidth: 960, quality: 0.8 })
-        : await pdf.renderRegion(c.page, c.rect || { x: 0.05, y: 0.05, w: 0.9, h: 0.45 }, { targetWidth: 1100 });
-      if (!url) continue;
-      c.imageDataUrl = url;
+      const url = kind === 'page'
+        ? await pdf.renderPageImage(pageNum, { maxWidth: 960, quality: 0.8 })
+        : await pdf.renderRegion(pageNum, rect || { x: 0.05, y: 0.05, w: 0.9, h: 0.45 }, { targetWidth: 1100 });
+      if (!url || mySeq !== pipHydrateSeq || pdf.destroyed) continue;
+      if (!(store.state.papers || []).some(p => p.id === paperId)) continue;
+      const live = getCardById(cardId);
+      if (!live || live.paperId !== paperId) continue;
+      live.imageDataUrl = url;
       writePipCards(cards);
-      const img = host.querySelector(`.pip-card[data-pip-id="${CSS.escape(c.id)}"] img.pip-crop-img`);
+      const img = host.querySelector(`.pip-card[data-pip-id="${CSS.escape(cardId)}"] img.pip-crop-img`);
       if (img) img.src = url;
     } catch {}
   }
@@ -228,16 +422,20 @@ async function hydrateMissingCropImages(host) {
 export function renderPipLayer() {
   const host = $('#pipLayer');
   if (!host) return;
-  flushAllPipReviews();
-  activeReviewFlushers.clear();
+  disposeAllCardControllers(true);
 
-  // Drop cards whose paper was deleted
+  // Drop cards whose paper was deleted (including when the last paper is deleted -> validPaperIds.size === 0),
+  // preserving recovery state ONLY if store initialization failed/corrupted (fixes P1-10).
+  const storeHealthy = !store._initializing && !store.lastSaveError && !store._staticError && !store.loadInfo?.corrupt;
   const validPaperIds = new Set((store.state.papers || []).map(p => p.id));
-  if (validPaperIds.size > 0) {
+  if (storeHealthy) {
     const filtered = cards.filter(c => validPaperIds.has(c.paperId));
     if (filtered.length !== cards.length) {
       cards = filtered;
       writePipCards(cards);
+    } else if (cards.length === 0 && hasPersistedPipArtifacts()) {
+      // Sweep any orphaned pr-v4-ui:pips / pr-v4-ui:crop:* keys left in storage
+      writePipCards([]);
     }
   }
 
@@ -253,7 +451,7 @@ export function renderPipLayer() {
   render(host, cards.map(c => renderSinglePipCard(c)));
   for (const c of cards) {
     const el = host.querySelector(`.pip-card[data-pip-id="${CSS.escape(c.id)}"]`);
-    if (el) wirePipCardInteractions(el, c);
+    if (el) wirePipCardInteractions(el, c.id);
   }
   hydrateMissingCropImages(host);
 }
@@ -265,6 +463,9 @@ function renderSinglePipCard(c) {
   const note = c.kind === 'note' && c.noteId
     ? store.state.notes.find(n => n.id === c.noteId)
     : null;
+  const noteText = (c.kind === 'note' && c.noteId && pendingNoteBuffers.has(c.noteId))
+    ? pendingNoteBuffers.get(c.noteId).text
+    : (note ? note.text : '');
   const rev = c.kind === 'review' ? reviewFor(c.paperId) : null;
 
   return html`<section
@@ -297,7 +498,7 @@ function renderSinglePipCard(c) {
         </div>
       ` : c.kind === 'note' ? html`
         ${(note?.quote || c.quote) ? html`<blockquote class="pip-quote">${(note?.quote || c.quote).slice(0, 220)}</blockquote>` : ''}
-        <textarea class="pip-note-editor" data-pip-note-text aria-label="悬浮随笔内容" placeholder="边滚读全文边记下跨页推导或对比想法（自动保存）…">${note ? note.text : ''}</textarea>
+        <textarea class="pip-note-editor" data-pip-note-text aria-label="悬浮随笔内容" placeholder="边滚读全文边记下跨页推导或对比想法（自动保存）…">${noteText}</textarea>
         <div class="pip-foot-bar">
           <span class="pip-autosave-hint" data-pip-status>${note?.type === 'question' ? (note.resolved ? '已解疑问' : '? 待解疑问 · 自动保存') : '随笔实时同步至本地库'}</span>
           <button type="button" class="pip-foot-link" data-pip-split title="切换双纸无框并排核对 (⌘⇧S)">⇄ 双纸并排核对</button>
@@ -327,16 +528,20 @@ function renderSinglePipCard(c) {
   </section>`;
 }
 
-function wirePipCardInteractions(el, card) {
+function wirePipCardInteractions(el, cardId) {
+  const initial = getCardById(cardId);
+  if (!initial) return;
+  const paperId = initial.paperId;
+
   const bringToFront = () => {
     const z = ++zCounter;
-    zOrders.set(card.id, z);
+    zOrders.set(cardId, z);
     el.style.zIndex = String(z);
   };
 
   el.addEventListener('pointerdown', bringToFront);
 
-  // Header pointer drag with viewport clamping & magnetic edge snap
+  // Header pointer drag with live card lookup, viewport clamping & magnetic edge snap
   const head = $('[data-pip-drag]', el);
   if (head) {
     head.addEventListener('dblclick', e => {
@@ -345,25 +550,29 @@ function wirePipCardInteractions(el, card) {
     });
     head.addEventListener('pointerdown', e => {
       if (e.button !== 0 || e.target.closest('button, input, textarea')) return;
+      const startCard = getCardById(cardId);
+      if (!startCard) return;
       e.preventDefault();
       bringToFront();
       head.setPointerCapture(e.pointerId);
       el.classList.add('is-dragging');
       const startX = e.clientX;
       const startY = e.clientY;
-      const origX = card.x;
-      const origY = card.y;
+      const origX = startCard.x;
+      const origY = startCard.y;
 
       const onMove = ev => {
+        const cur = getCardById(cardId);
+        if (!cur) return;
         const next = clampAndSnapPipRect({
           x: origX + (ev.clientX - startX),
           y: origY + (ev.clientY - startY),
-          w: card.w,
-          h: card.h,
-          collapsed: card.collapsed,
+          w: cur.w,
+          h: cur.h,
+          collapsed: cur.collapsed,
         }, viewport(), { snap: true });
-        card.x = next.x;
-        card.y = next.y;
+        cur.x = next.x;
+        cur.y = next.y;
         el.style.left = next.x + 'px';
         el.style.top = next.y + 'px';
         el.classList.toggle('is-snapped', Boolean(next.snappedX || next.snappedY));
@@ -384,11 +593,12 @@ function wirePipCardInteractions(el, card) {
     });
   }
 
-  // Bottom-right continuous resize handle
+  // Bottom-right continuous resize handle with live card lookup
   const resizer = $('[data-pip-resize]', el);
   if (resizer) {
     resizer.addEventListener('pointerdown', e => {
-      if (e.button !== 0 || card.collapsed) return;
+      const startCard = getCardById(cardId);
+      if (e.button !== 0 || !startCard || startCard.collapsed) return;
       e.preventDefault();
       e.stopPropagation();
       bringToFront();
@@ -396,21 +606,23 @@ function wirePipCardInteractions(el, card) {
       el.classList.add('is-resizing');
       const startX = e.clientX;
       const startY = e.clientY;
-      const origW = card.w;
-      const origH = card.h;
+      const origW = startCard.w;
+      const origH = startCard.h;
 
       const onMove = ev => {
+        const cur = getCardById(cardId);
+        if (!cur) return;
         const next = clampAndSnapPipRect({
-          x: card.x,
-          y: card.y,
+          x: cur.x,
+          y: cur.y,
           w: origW + (ev.clientX - startX),
           h: origH + (ev.clientY - startY),
           collapsed: false,
         }, viewport(), { snap: false });
-        card.w = next.w;
-        card.h = next.h;
-        card.x = next.x;
-        card.y = next.y;
+        cur.w = next.w;
+        cur.h = next.h;
+        cur.x = next.x;
+        cur.y = next.y;
         el.style.width = next.w + 'px';
         el.style.height = next.h + 'px';
         el.style.left = next.x + 'px';
@@ -432,65 +644,178 @@ function wirePipCardInteractions(el, card) {
   }
 
   function toggleCollapse() {
-    card.collapsed = !card.collapsed;
-    const clamped = clampAndSnapPipRect(card, viewport(), { snap: false });
-    card.x = clamped.x;
-    card.y = clamped.y;
+    flushCardController(cardId, false);
+    const cur = getCardById(cardId);
+    if (!cur) return;
+    cur.collapsed = !cur.collapsed;
+    const clamped = clampAndSnapPipRect(cur, viewport(), { snap: false });
+    cur.x = clamped.x;
+    cur.y = clamped.y;
     writePipCards(cards);
     renderPipLayer();
   }
 
   $('[data-pip-collapse]', el)?.addEventListener('click', toggleCollapse);
-  $('[data-pip-close]', el)?.addEventListener('click', () => closePipCard(card.id));
+  $('[data-pip-close]', el)?.addEventListener('click', () => closePipCard(cardId));
   $('[data-pip-jump]', el)?.addEventListener('click', () => {
-    hooks.onJumpToAnchor?.(card);
+    const cur = getCardById(cardId);
+    if (cur) hooks.onJumpToAnchor?.(cur);
   });
   $('[data-pip-split]', el)?.addEventListener('click', () => {
-    hooks.onOpenSplit?.(card.paperId, card.page || 1);
+    const cur = getCardById(cardId);
+    if (cur) hooks.onOpenSplit?.(cur.paperId, cur.page || 1);
   });
 
-  // Caption edit for crop/page cards
+  const flushFns = [];
+  const cancelFns = [];
+  const disposeFns = [];
+
+  // Caption edit for crop/page cards: synchronous live state update + debounced storage write (fixes P1-2)
   const capInput = $('[data-pip-caption]', el);
   if (capInput) {
-    const saveCap = debounce(() => {
-      card.caption = capInput.value.trim();
-      const pageTag = card.page ? `P.${String(card.page).padStart(2, '0')}` : '';
-      if (card.caption && card.kind === 'crop') {
-        card.title = `画中画钉图 · ${card.caption} (来自 ${pageTag})`;
-        const titleEl = $('.pip-title', el);
-        if (titleEl) titleEl.textContent = card.title;
-      }
+    const persistCap = debounce(() => {
+      if (!getCardById(cardId)) return;
       writePipCards(cards);
-    }, 350);
-    capInput.addEventListener('input', saveCap);
+    }, 250);
+    capInput.addEventListener('input', () => {
+      const cur = getCardById(cardId);
+      if (!cur) return;
+      cur.caption = capInput.value.trim();
+      cur.userEditedCaption = cur.caption.length > 0;
+      const pageTag = cur.page ? `P.${String(cur.page).padStart(2, '0')}` : '';
+      if (cur.caption && cur.kind === 'crop') {
+        cur.title = `画中画钉图 · ${cur.caption} (来自 ${pageTag})`;
+        const titleEl = $('.pip-title', el);
+        if (titleEl) titleEl.textContent = cur.title;
+      }
+      persistCap();
+    });
+    flushFns.push(() => persistCap.flush());
+    cancelFns.push(() => persistCap.cancel());
   }
 
-  // Note text live sync to store.state.notes
+  // Note text live sync to store.state.notes with synchronous draft + dirty buffer + 0ms quota commit (fixes P1-1)
   const noteInput = $('[data-pip-note-text]', el);
-  if (noteInput && card.noteId) {
+  if (noteInput && initial.noteId) {
+    const noteId = initial.noteId;
     const statusEl = $('[data-pip-status]', el);
-    const saveNote = debounce(() => {
-      const target = store.state.notes.find(n => n.id === card.noteId);
-      if (!target) return;
-      const val = noteInput.value.trim();
-      if (target.text === val) return;
+
+    const commitNoteNow = () => {
+      const curCard = getCardById(cardId);
+      if (!curCard) return null;
+      const target = store.state.notes.find(n => n.id === noteId && n.paperId === curCard.paperId);
+      if (!target) {
+        pendingNoteBuffers.delete(noteId);
+        removePipNoteDraftRecord(noteId);
+        return null;
+      }
+      const val = noteInput.isConnected ? noteInput.value : (pendingNoteBuffers.get(noteId)?.text ?? target.text);
+      const buf = pendingNoteBuffers.get(noteId);
+      const snapSeq = buf ? buf.seq : 0;
+
+      if (target.text === val) {
+        if (buf) {
+          return Promise.resolve(store._idbWritePromise).then(() => {
+            const latest = pendingNoteBuffers.get(noteId);
+            if (latest && latest.seq <= snapSeq) {
+              pendingNoteBuffers.delete(noteId);
+              removePipNoteDraftRecord(noteId);
+            }
+          });
+        }
+        return null;
+      }
+
       target.text = val;
-      if (target.type === 'highlight' && val) target.type = 'comment';
+      if (target.type === 'highlight' && val.trim()) target.type = 'comment';
+      if (buf) {
+        if (!buf.inFlight.includes(val)) buf.inFlight = [...buf.inFlight, val].slice(-4);
+        writePipNoteDraftRecord(noteId, {
+          v: 1, paperId: curCard.paperId, noteId, text: val, base: buf.base, inFlight: buf.inFlight,
+          updatedAt: new Date().toISOString(),
+        });
+      }
       const res = store.save();
       hooks.onNotesMutated?.();
-      if (res.ok && statusEl) {
-        res.durable.then(() => {
-          if (statusEl.isConnected) statusEl.textContent = '已自动保存 ✓';
+      if (res?.ok && res.durable) {
+        return res.durable.then(() => {
+          const latest = pendingNoteBuffers.get(noteId);
+          if (latest && latest.seq <= snapSeq) {
+            pendingNoteBuffers.delete(noteId);
+            removePipNoteDraftRecord(noteId);
+          } else if (latest) {
+            latest.base = val;
+            latest.inFlight = latest.inFlight.filter(v => v !== val);
+            writePipNoteDraftRecord(noteId, {
+              v: 1, paperId: curCard.paperId, noteId, text: latest.text, base: latest.base,
+              inFlight: latest.inFlight, updatedAt: new Date().toISOString(),
+            });
+          }
+          if (statusEl?.isConnected && (!latest || latest.seq <= snapSeq)) {
+            statusEl.textContent = '已自动保存 ✓';
+          }
         }).catch(() => {});
       }
-    }, 400);
+      return null;
+    };
+
+    const debouncedNoteSave = debounce(() => { commitNoteNow(); }, 400);
+    const immediateCommitter = createImmediateSingleFlightCommitter(commitNoteNow);
+
     noteInput.addEventListener('input', () => {
-      if (statusEl) statusEl.textContent = '保存中…';
-      saveNote();
+      const curCard = getCardById(cardId);
+      if (!curCard) return;
+      const target = store.state.notes.find(n => n.id === noteId && n.paperId === curCard.paperId);
+      if (!target) return;
+      const val = noteInput.value;
+      let buf = pendingNoteBuffers.get(noteId);
+      if (!buf) {
+        buf = {
+          cardId,
+          paperId: curCard.paperId,
+          noteId,
+          text: val,
+          base: target.text || '',
+          inFlight: [],
+          seq: 0,
+        };
+        pendingNoteBuffers.set(noteId, buf);
+      } else {
+        buf.cardId = cardId;
+        buf.text = val;
+      }
+      buf.seq++;
+      const lsSaved = writePipNoteDraftRecord(noteId, {
+        v: 1,
+        paperId: curCard.paperId,
+        noteId,
+        text: val,
+        base: buf.base,
+        inFlight: buf.inFlight,
+        updatedAt: new Date().toISOString(),
+      });
+      if (!lsSaved) {
+        if (statusEl) statusEl.textContent = QUOTA_WARNING;
+        debouncedNoteSave.cancel();
+        immediateCommitter.triggerImmediate();
+      } else {
+        if (statusEl) statusEl.textContent = '保存中…';
+        debouncedNoteSave();
+      }
     });
+
+    flushFns.push(() => {
+      debouncedNoteSave.cancel();
+      immediateCommitter.flushSync();
+    });
+    cancelFns.push(() => {
+      debouncedNoteSave.cancel();
+      immediateCommitter.dispose();
+    });
+    disposeFns.push(() => immediateCommitter.dispose());
   }
 
-  // Structured review 3-field autosave wired through review-draft.js fast-reload protection!
+  // Structured review 3-field autosave wired through review-draft.js + 0ms single-flight quota commit (fixes P1-11)
   const revInputs = $$('[data-pip-rev]', el);
   if (revInputs.length) {
     const inputs = Object.fromEntries(revInputs.map(node => [node.dataset.pipRev, node]));
@@ -501,10 +826,12 @@ function wirePipCardInteractions(el, card) {
     let seq = 0;
     let latestUnprotectedToken = 0;
 
-    const saveRev = debounce(() => {
+    const commitRevNow = () => {
+      const curCard = getCardById(cardId);
+      if (!curCard) return null;
       const before = {};
       const savedFields = {};
-      const cur = reviewFor(card.paperId);
+      const cur = reviewFor(curCard.paperId);
       for (const key of dirty) {
         if (!inputs[key]?.isConnected) continue;
         const text = inputs[key].value;
@@ -516,40 +843,68 @@ function wirePipCardInteractions(el, card) {
       if (!Object.keys(before).length) {
         if (latestUnprotectedToken > 0) {
           const snap = latestUnprotectedToken;
-          Promise.resolve(store._idbWritePromise).then(() => clearUnprotectedReviewDraft(card.paperId, snap));
+          return Promise.resolve(store._idbWritePromise).then(() => clearUnprotectedReviewDraft(curCard.paperId, snap));
         }
-        return;
+        return null;
       }
       const at = cur.draftAt = new Date().toISOString();
       const revSeq = ++seq;
       const tokenSnap = latestUnprotectedToken;
-      markReviewDraftInFlight(card.paperId, savedFields);
-      const res = store.save({ paperId: card.paperId, before });
-      if (res.ok) {
-        res.durable.then(() => {
+      markReviewDraftInFlight(curCard.paperId, savedFields);
+      const res = store.save({ paperId: curCard.paperId, before });
+      if (res.ok && res.durable) {
+        return res.durable.then(() => {
           Object.assign(committed, savedFields);
-          acknowledgeReviewDraft(card.paperId, savedFields, tokenSnap);
+          acknowledgeReviewDraft(curCard.paperId, savedFields, tokenSnap);
           if (revSeq === seq && statusEl?.isConnected) statusEl.textContent = '已存本机 · ' + fmtDateTime(at);
         }).catch(() => {});
       }
-    }, 600);
+      return null;
+    };
 
-    activeReviewFlushers.set(card.id, () => saveRev.flush?.());
+    const saveRev = debounce(() => { commitRevNow(); }, 600);
+    const immediateRev = createImmediateSingleFlightCommitter(commitRevNow);
+    const flushRev = () => {
+      saveRev.cancel();
+      immediateRev.flushSync();
+    };
+    const unregisterGlobal = registerReviewEditorFlusher(flushRev);
+
+    flushFns.push(flushRev);
+    cancelFns.push(() => {
+      saveRev.cancel();
+      immediateRev.dispose();
+    });
+    disposeFns.push(() => {
+      unregisterGlobal();
+      immediateRev.dispose();
+    });
 
     for (const [key, node] of Object.entries(inputs)) {
       node.addEventListener('input', () => {
+        const curCard = getCardById(cardId);
+        if (!curCard) return;
         seq++;
         dirty.add(key);
         const validIds = new Set(store.state.papers.map(x => x.id));
-        const draftRes = stageReviewDraftField(card.paperId, key, node.value, committed[key], { validPaperIds: validIds });
+        const draftRes = stageReviewDraftField(curCard.paperId, key, node.value, committed[key], { validPaperIds: validIds });
         if (!draftRes.saved) {
           latestUnprotectedToken = Math.max(latestUnprotectedToken, draftRes.unprotectedToken || 0);
           if (statusEl) statusEl.textContent = QUOTA_WARNING;
-        } else if (statusEl) {
-          statusEl.textContent = '正在自动保存…';
+          saveRev.cancel();
+          immediateRev.triggerImmediate();
+        } else {
+          if (statusEl) statusEl.textContent = '正在自动保存…';
+          saveRev();
         }
-        saveRev();
       });
     }
   }
+
+  activeCardControllers.set(cardId, {
+    paperId,
+    flush: () => flushFns.forEach(fn => fn()),
+    cancel: () => cancelFns.forEach(fn => fn()),
+    dispose: () => disposeFns.forEach(fn => fn()),
+  });
 }

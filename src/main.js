@@ -4,8 +4,14 @@ import { closeStaleSessions } from './domain/session.js';
 import { $, toast } from './ui/dom.js';
 import { initSidebar, updateSidebar, applySidebar, openMobileNav, setSidebarCommandHook } from './ui/sidebar.js';
 import { initImport } from './ui/import.js';
-import { reconcilePendingReviewDrafts, hasUnprotectedReviewDrafts } from './ui/review-draft.js';
-import { initPipLayer, renderPipLayer } from './ui/pip-cards.js';
+import { reconcilePendingReviewDrafts, hasUnprotectedReviewDrafts, flushAllActiveReviewEditors } from './ui/review-draft.js';
+import {
+  initPipLayer,
+  renderPipLayer,
+  flushAllPipDrafts,
+  hasUnconfirmedPipNoteDrafts,
+  reconcilePendingPipNoteDrafts,
+} from './ui/pip-cards.js';
 import { initCommandPalette, openCommandPalette } from './ui/command-palette.js';
 import * as home from './ui/home.js';
 import * as library from './ui/library.js';
@@ -42,6 +48,8 @@ function parseHash() {
 async function route() {
   const seq = ++routeSeq;
   const { name, params } = parseHash();
+  flushAllPipDrafts();
+  flushAllActiveReviewEditors();
   openMobileNav(false);
   const prev = active;
   active = null;
@@ -75,6 +83,7 @@ async function boot() {
   await store.init();
   if (!store.lastSaveError) {
     try { await reconcilePendingReviewDrafts(store); } catch (err) { console.error(err); }
+    try { await reconcilePendingPipNoteDrafts(store); } catch (err) { console.error(err); }
   }
   applySettings();
   setSidebarCommandHook(() => openCommandPalette());
@@ -92,6 +101,7 @@ async function boot() {
     },
     onNotesMutated: () => reader.refreshActiveReaderMarks(),
     getPdfForPaper: paperId => reader.getActivePdfIfMatches(paperId),
+    onDismissOccludingSheet: () => reader.dismissActiveSheetsForPip?.(),
   });
   initCommandPalette({
     onTriggerPipCrop: () => reader.triggerActivePipCropMode(),
@@ -124,7 +134,10 @@ async function boot() {
       toast('发现并发修改，已保留两个版本。请在设置中导出冲突记录。', { sticky: true });
     }
     if (type === 'reload') {
-      if (!store.lastSaveError) reconcilePendingReviewDrafts(store).catch(err => console.error(err));
+      if (!store.lastSaveError) {
+        reconcilePendingReviewDrafts(store).catch(err => console.error(err));
+        reconcilePendingPipNoteDrafts(store).catch(err => console.error(err));
+      }
       applySettings();
       applySidebar();
       route();
@@ -140,7 +153,9 @@ async function boot() {
   if (!location.hash) history.replaceState(null, '', '#/library');
   window.addEventListener('hashchange', route);
   window.addEventListener('beforeunload', e => {
-    if (hasUnprotectedReviewDrafts()) {
+    flushAllPipDrafts();
+    flushAllActiveReviewEditors();
+    if (hasUnprotectedReviewDrafts() || hasUnconfirmedPipNoteDrafts()) {
       e.preventDefault();
       e.returnValue = '';
     }

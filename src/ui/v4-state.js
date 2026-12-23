@@ -10,9 +10,21 @@ export const V4_STORAGE_PREFIX = 'pr-v4-ui:';
 export const V4_PREFS_KEY = V4_STORAGE_PREFIX + 'prefs';
 export const V4_PIPS_KEY = V4_STORAGE_PREFIX + 'pips';
 export const V4_CROP_PREFIX = V4_STORAGE_PREFIX + 'crop:';
+export const V4_NOTE_DRAFT_PREFIX = V4_STORAGE_PREFIX + 'note-draft:';
 export const MAX_PIP_CARDS = 4;
 
-const memoryFallback = new Map();
+const memoryByBackend = new WeakMap();
+const nullBackendMemory = new Map();
+
+function memFor(storage) {
+  if (!storage || typeof storage !== 'object') return nullBackendMemory;
+  let m = memoryByBackend.get(storage);
+  if (!m) {
+    m = new Map();
+    memoryByBackend.set(storage, m);
+  }
+  return m;
+}
 
 function defaultStorage() {
   try {
@@ -43,10 +55,14 @@ function listPrefixedKeys(storage, prefix) {
 }
 
 function safeSetItem(storage, key, rawValue, evictPrefix = V4_CROP_PREFIX) {
-  memoryFallback.set(key, rawValue);
-  if (!storage) return false;
+  const mem = memFor(storage);
+  if (!storage) {
+    mem.set(key, { value: rawValue, newer: true });
+    return false;
+  }
   try {
     storage.setItem(key, rawValue);
+    mem.set(key, { value: rawValue, newer: false });
     return true;
   } catch {
     // Evict cached crop images under our own `pr-v4-ui:crop:*` namespace first; never touch app data.
@@ -55,32 +71,38 @@ function safeSetItem(storage, key, rawValue, evictPrefix = V4_CROP_PREFIX) {
       try { storage.removeItem(victim); } catch {}
       try {
         storage.setItem(key, rawValue);
+        mem.set(key, { value: rawValue, newer: false });
         return true;
       } catch {}
     }
+    // Quota remained full: mark session memory as newer than stale storage value (fixes P2-1).
+    mem.set(key, { value: rawValue, newer: true });
     return false;
   }
 }
 
 function safeGetItem(storage, key) {
+  const mem = memFor(storage);
+  const memEntry = mem.get(key);
+  if (memEntry && memEntry.newer) return memEntry.value;
   if (storage) {
     try {
       const v = storage.getItem(key);
       if (v !== null && v !== undefined) return v;
     } catch {}
   }
-  return memoryFallback.get(key) ?? null;
+  return memEntry ? memEntry.value : null;
 }
 
 function safeRemoveItem(storage, key) {
-  memoryFallback.delete(key);
+  memFor(storage).delete(key);
   if (!storage) return;
   try { storage.removeItem(key); } catch {}
 }
 
 export function clearAllV4UiState(options = {}) {
   const storage = options.storage !== undefined ? options.storage : defaultStorage();
-  memoryFallback.clear();
+  memFor(storage).clear();
   for (const k of listPrefixedKeys(storage, V4_STORAGE_PREFIX)) {
     try { storage.removeItem(k); } catch {}
   }
@@ -188,16 +210,33 @@ export function clampAndSnapPipRect(rect, viewport = { width: 1440, height: 900 
   return { x, y, w, h, collapsed, snappedX, snappedY };
 }
 
-export function defaultSpawnPipRect(existingCards = [], viewport = { width: 1440, height: 900 }, kind = 'crop') {
+export function defaultSpawnPipRect(existingCards = [], viewport = { width: 1440, height: 900 }, kind = 'crop', opts = {}) {
   const vw = Math.max(320, Number(viewport?.width) || 1440);
   const vh = Math.max(400, Number(viewport?.height) || 900);
-  const w = Math.min(vw - 28, kind === 'review' ? 368 : kind === 'note' ? 360 : 372);
+  const narrow = vw <= 720;
+  const pad = 12;
+  const baseLeftSafe = narrow ? pad : 64;
+  const leftBound = Math.max(baseLeftSafe, Math.round(Number(opts.leftInset) || 0));
+  const rightBound = Math.min(vw - pad, vw - Math.max(0, Math.round(Number(opts.rightInset) || 0)));
+  const topBase = Math.max(76, Math.round(Number(opts.topInset) || 76));
+
+  const prefW = kind === 'review' ? 368 : kind === 'note' ? 360 : 372;
   const h = kind === 'review' ? 310 : kind === 'note' ? 228 : 248;
   const idx = existingCards.length % MAX_PIP_CARDS;
   const colShift = Math.floor(idx / 2) * 32;
   const rowSlot = idx % 2;
-  const x = Math.max(14, vw - w - 20 - colShift);
-  const y = Math.min(vh - h - 20, 76 + rowSlot * 262);
+
+  const availW = rightBound - leftBound;
+  let w;
+  let x;
+  if (availW >= 240) {
+    w = Math.min(prefW, availW);
+    x = Math.max(leftBound, rightBound - w - 8 - colShift);
+  } else {
+    w = Math.min(vw - 28, prefW);
+    x = Math.max(14, vw - w - 20 - colShift);
+  }
+  const y = Math.min(Math.max(topBase, vh - h - 20), topBase + rowSlot * 262);
   return clampAndSnapPipRect({ x, y, w, h, collapsed: false }, viewport, { snap: false });
 }
 
@@ -222,6 +261,8 @@ export function readPipCards(options = {}) {
         noteId: c.noteId ? String(c.noteId) : null,
         quote: String(c.quote || ''),
         caption: String(c.caption || ''),
+        autoCaption: String(c.autoCaption ?? ''),
+        userEditedCaption: !!c.userEditedCaption,
         x: Number(c.x) || 960,
         y: Number(c.y) || 76,
         w: Number(c.w) || 356,
@@ -240,10 +281,19 @@ export function writePipCards(cards, options = {}) {
   const clean = (Array.isArray(cards) ? cards : []).slice(0, MAX_PIP_CARDS);
   const keepIds = new Set(clean.map(c => c.id));
 
-  // Prune orphaned crop entries
-  for (const k of listPrefixedKeys(storage, V4_CROP_PREFIX)) {
+  // Prune orphaned crop entries across both storage and memory fallback
+  const allCropKeys = new Set([
+    ...listPrefixedKeys(storage, V4_CROP_PREFIX),
+    ...[...memFor(storage).keys()].filter(k => k.startsWith(V4_CROP_PREFIX)),
+  ]);
+  for (const k of allCropKeys) {
     const id = k.slice(V4_CROP_PREFIX.length);
     if (!keepIds.has(id)) safeRemoveItem(storage, k);
+  }
+
+  if (!clean.length) {
+    safeRemoveItem(storage, V4_PIPS_KEY);
+    return clean;
   }
 
   const metaOnly = clean.map(c => {
@@ -255,8 +305,84 @@ export function writePipCards(cards, options = {}) {
   return clean;
 }
 
+export function hasPersistedPipArtifacts(options = {}) {
+  const storage = options.storage !== undefined ? options.storage : defaultStorage();
+  if (safeGetItem(storage, V4_PIPS_KEY)) return true;
+  if (listPrefixedKeys(storage, V4_CROP_PREFIX).length > 0) return true;
+  for (const k of memFor(storage).keys()) {
+    if (k === V4_PIPS_KEY || k.startsWith(V4_CROP_PREFIX)) return true;
+  }
+  return false;
+}
+
+export function removePipStateForPaper(paperId, options = {}) {
+  if (!paperId) return [];
+  const storage = options.storage !== undefined ? options.storage : defaultStorage();
+  const current = readPipCards({ storage });
+  const survivors = current.filter(c => c.paperId !== paperId);
+  writePipCards(survivors, { storage });
+
+  // Remove any pending PiP note draft keys belonging to this paper
+  const draftKeys = new Set([
+    ...listPrefixedKeys(storage, V4_NOTE_DRAFT_PREFIX),
+    ...[...memFor(storage).keys()].filter(k => k.startsWith(V4_NOTE_DRAFT_PREFIX)),
+  ]);
+  for (const k of draftKeys) {
+    try {
+      const raw = safeGetItem(storage, k);
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (!parsed || parsed.paperId === paperId) safeRemoveItem(storage, k);
+    } catch {
+      safeRemoveItem(storage, k);
+    }
+  }
+
+  const prefs = readV4Prefs({ storage });
+  if (prefs.splitPaperId === paperId) {
+    writeV4Prefs({ splitPaperId: null, splitPage: 1 }, { storage });
+  }
+  return survivors;
+}
+
+// Lightweight synchronous PiP note draft helpers (under `pr-v4-ui:note-draft:<noteId>`)
+export function writePipNoteDraftRecord(noteId, record, options = {}) {
+  if (!noteId) return false;
+  const storage = options.storage !== undefined ? options.storage : defaultStorage();
+  const key = V4_NOTE_DRAFT_PREFIX + noteId;
+  if (!record) {
+    safeRemoveItem(storage, key);
+    return true;
+  }
+  return safeSetItem(storage, key, JSON.stringify(record));
+}
+
+export function readAllPipNoteDraftRecords(options = {}) {
+  const storage = options.storage !== undefined ? options.storage : defaultStorage();
+  const keys = listPrefixedKeys(storage, V4_NOTE_DRAFT_PREFIX);
+  const out = [];
+  for (const k of keys) {
+    try {
+      const raw = storage?.getItem(k);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.noteId === 'string') out.push({ key: k, ...parsed });
+    } catch {}
+  }
+  return out;
+}
+
+export function removePipNoteDraftRecord(noteId, options = {}) {
+  if (!noteId) return;
+  const storage = options.storage !== undefined ? options.storage : defaultStorage();
+  safeRemoveItem(storage, V4_NOTE_DRAFT_PREFIX + noteId);
+}
+
 export function upsertPipCard(existing, incoming, viewport = { width: 1440, height: 900 }, options = {}) {
   const list = Array.isArray(existing) ? [...existing] : [];
+  const vw = Math.max(320, Number(viewport?.width) || 1440);
+  const leftBound = Math.max(vw <= 720 ? 12 : 64, Math.round(Number(options.leftInset) || 0));
+  const rightBound = Math.min(vw - 12, vw - Math.max(0, Math.round(Number(options.rightInset) || 0)));
+
   // Deduplicate identical note/review/page pins so re-pinning focuses & expands instead of duplicating
   const matchIdx = list.findIndex(c => {
     if (c.paperId !== incoming.paperId || c.kind !== incoming.kind) return false;
@@ -269,13 +395,44 @@ export function upsertPipCard(existing, incoming, viewport = { width: 1440, heig
   let evicted = null;
   if (matchIdx >= 0) {
     const prev = list[matchIdx];
+    const hasCustomCaption = Boolean(
+      prev.userEditedCaption
+      || (prev.caption && prev.caption !== String(prev.autoCaption ?? '')),
+    );
+    const preservedCaption = hasCustomCaption
+      ? prev.caption
+      : (incoming.caption !== undefined ? incoming.caption : prev.caption);
+    const preservedTitle = (hasCustomCaption && prev.kind === 'crop' && prev.caption)
+      ? prev.title
+      : (incoming.title || prev.title);
+
+    let nextX = prev.x;
+    let nextY = prev.y;
+    let nextW = prev.w;
+    // If re-pinning while a side drawer occludes the existing card's x range, nudge into the visible safe area
+    if ((options.leftInset || options.rightInset) && rightBound - leftBound >= 240) {
+      if (nextW > rightBound - leftBound) nextW = rightBound - leftBound;
+      if (nextX + nextW > rightBound) nextX = Math.max(leftBound, rightBound - nextW - 8);
+      if (nextX < leftBound) nextX = leftBound;
+    }
+    if (options.topInset && nextY < options.topInset) {
+      nextY = Math.min(Math.max(12, (Number(viewport?.height) || 900) - prev.h - 20), Math.round(options.topInset));
+    }
+
     const updated = {
       ...prev,
       ...incoming,
       id: prev.id,
-      x: prev.x,
-      y: prev.y,
-      w: prev.w,
+      title: preservedTitle,
+      caption: String(preservedCaption || ''),
+      autoCaption: prev.autoCaption !== undefined && prev.autoCaption !== ''
+        ? String(prev.autoCaption)
+        : String(incoming.autoCaption ?? incoming.caption ?? ''),
+      userEditedCaption: hasCustomCaption || !!incoming.userEditedCaption,
+      imageDataUrl: incoming.imageDataUrl || prev.imageDataUrl || '',
+      x: nextX,
+      y: nextY,
+      w: nextW,
       h: prev.h,
       collapsed: false,
     };
@@ -289,7 +446,8 @@ export function upsertPipCard(existing, incoming, viewport = { width: 1440, heig
     }
     const geom = (Number.isFinite(incoming.x) && Number.isFinite(incoming.y))
       ? clampAndSnapPipRect(incoming, viewport, { snap: false })
-      : defaultSpawnPipRect(list, viewport, incoming.kind);
+      : defaultSpawnPipRect(list, viewport, incoming.kind, options);
+    const initCaption = String(incoming.caption || '');
     list.push({
       id: incoming.id || ('pip-' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36)),
       kind: incoming.kind || 'crop',
@@ -300,7 +458,9 @@ export function upsertPipCard(existing, incoming, viewport = { width: 1440, heig
       rect: incoming.rect ? normalizeCropRect(incoming.rect) : null,
       noteId: incoming.noteId || null,
       quote: incoming.quote || '',
-      caption: incoming.caption || '',
+      caption: initCaption,
+      autoCaption: incoming.autoCaption !== undefined ? String(incoming.autoCaption || '') : initCaption,
+      userEditedCaption: !!incoming.userEditedCaption,
       createdAt: incoming.createdAt || new Date().toISOString(),
       imageDataUrl: incoming.imageDataUrl || '',
       ...geom,
@@ -501,7 +661,8 @@ export function searchCommandIndex(state, query = '', context = {}) {
   for (const p of papers) {
     const rev = state?.reviews?.[p.id];
     const pNotes = (state?.notes || []).filter(n => n.paperId === p.id);
-    const openQ = pNotes.filter(n => n.type === 'question' && !n.resolved).length;
+    const pUnclear = (state?.events || []).filter(e => e.paperId === p.id && e.feedback === 'unclear').length;
+    const openQ = pNotes.filter(n => n.type === 'question' && !n.resolved).length + pUnclear;
     const sc = scoreFields(
       terms,
       `${p.title} ${p.authors} ${p.year} ${p.venue} ${(p.tags || []).join(' ')}`,
@@ -556,6 +717,40 @@ export function searchCommandIndex(state, query = '', context = {}) {
       quote: n.quote || '',
       snippet: n.text ? `${n.text}${n.quote ? ' — “' + n.quote + '”' : ''}` : n.quote,
       href: paperJumpHref(p.id, { noteId: n.id }),
+    });
+  }
+
+  for (const e of (state?.events || [])) {
+    if (e.feedback !== 'unclear') continue;
+    const p = paperMap.get(e.paperId);
+    if (!p) continue;
+    const qText = e.question || '';
+    const quoteText = e.quote || '';
+    const respText = e.response || '';
+    const sc = scoreFields(
+      terms,
+      `${qText} ${quoteText}`,
+      `${respText} ${p.title} ${p.authors} 待解疑问 仍不理解`,
+    );
+    if (!sc) continue;
+    const page = e.anchor?.page || p.readerPos?.page || 1;
+    deepHits.push({
+      id: 'event:' + e.id,
+      group: 'hits',
+      kind: 'question',
+      badge: '仍不理解 · 待解',
+      score: sc + 3,
+      paperId: p.id,
+      paper: p,
+      event: e,
+      eventId: e.id,
+      page,
+      anchor: e.anchor || null,
+      title: `${shortPaperChipLabel(p, 20)}${e.anchor?.page ? ` · [P.${String(page).padStart(2, '0')}]` : ''}`,
+      subtitle: qText || quoteText || '标记为「仍不理解」的 AI 讨论',
+      quote: quoteText,
+      snippet: qText ? `${qText}${quoteText ? ' — “' + quoteText + '”' : ''}` : (quoteText || respText.slice(0, 220)),
+      href: paperJumpHref(p.id, { eventId: e.id }),
     });
   }
 

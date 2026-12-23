@@ -232,6 +232,8 @@ body.nav-drawer-open .nav-shade {
   grid-template-columns: minmax(0, 1fr);
   width: 100%;
   height: 100%;
+  min-height: 0;
+  overflow: hidden;
 }
 .reader-stage.is-split {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -243,6 +245,8 @@ body.nav-drawer-open .nav-shade {
   display: block;
   height: 100%;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .chromeless-reader .doc {
@@ -1097,14 +1101,19 @@ body:not(.route-read) .pip-layer {
 
 /* Dual-Paper Frameless Split View */
 .split-column {
-  height: 100dvh;
+  height: 100%;
+  max-height: 100dvh;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   position: relative;
 }
 .split-pane-shell {
   position: relative;
   width: 100%;
   height: 100%;
+  min-height: 0;
+  overflow: hidden;
 }
 .split-island-bar {
   position: absolute;
@@ -1164,17 +1173,26 @@ body:not(.route-read) .pip-layer {
   padding: 0 2px !important;
 }
 .split-doc.doc {
-  height: 100dvh;
+  height: 100%;
+  max-height: 100dvh;
+  min-height: 0;
   border-left: 1px dashed var(--line-2);
 }
 .split-doc .pdf-pages {
-  padding-top: 104px !important;
+  padding-top: 112px !important;
+}
+.split-doc .doc-paste,
+.split-doc .doc-status {
+  padding-top: 118px;
 }
 
 /* ---------- 5. Stage Kanban Board & Space-Key Quick Inspector ---------- */
 .kanban-workspace.page,
 .v4-synthesis-workspace.page {
+  width: 100%;
   max-width: 1420px;
+  min-width: 0;
+  box-sizing: border-box;
   margin: 0 auto;
 }
 
@@ -1339,6 +1357,23 @@ body:not(.route-read) .pip-layer {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 14px;
+  flex-wrap: wrap;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+.v4-sub-bar > *,
+#kFacets,
+#libGroups {
+  min-width: 0;
+  max-width: 100%;
+}
+#kFacets {
+  flex: 1 1 auto;
+}
+.v4-sub-bar .facets {
+  max-width: 100%;
+  min-width: 0;
   flex-wrap: wrap;
 }
 .v4-sub-bar select {
@@ -2175,7 +2210,77 @@ mark.cmd-mark {
   .reader-stage.is-split {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 0;
     padding: 0;
+    height: 100%;
+    max-height: 100dvh;
+    overflow: hidden;
+  }
+  .reader-stage.is-split .doc-column,
+  .reader-stage.is-split .split-column,
+  .reader-stage.is-split .split-pane-shell,
+  .reader-stage.is-split .doc,
+  .reader-stage.is-split .split-doc.doc {
+    height: 100% !important;
+    max-height: 100% !important;
+    min-height: 0 !important;
+  }
+  .reader-stage.is-split .split-doc.doc {
+    border-left: 0;
+    border-top: 1px dashed var(--line-2);
+  }
+  .reader-stage.is-split .doc-column .pdf-pages {
+    padding-top: 56px !important;
+    padding-bottom: 18px !important;
+  }
+  .reader-stage.is-split .split-doc .pdf-pages {
+    padding-top: 50px !important;
+    padding-bottom: 72px !important;
+  }
+  .reader-stage.is-split .split-doc .doc-paste,
+  .reader-stage.is-split .split-doc .doc-status {
+    padding-top: 56px;
+  }
+  .reader-stage.is-split .split-island-bar {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    transform: none;
+    width: auto;
+    max-width: none;
+    box-sizing: border-box;
+    gap: 4px;
+    padding: 4px 7px;
+  }
+  .reader-stage.is-split .split-badge {
+    display: none;
+  }
+  .reader-stage.is-split .split-island-bar select.split-paper-select {
+    flex: 1 1 0%;
+    min-width: 0 !important;
+    width: 0 !important;
+    max-width: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    padding: 0 20px 0 8px !important;
+    height: 26px;
+  }
+  .reader-stage.is-split .split-pager {
+    flex: 0 0 auto;
+    gap: 2px;
+    font-size: 11px;
+  }
+  .reader-stage.is-split .split-island-bar .island-icon-btn {
+    width: 26px;
+    height: 26px;
+    flex: 0 0 26px;
+  }
+  .reader-stage.is-split .split-island-bar input.split-page-input {
+    width: 26px !important;
+    height: 22px !important;
+    font-size: 11px;
   }
 }
 

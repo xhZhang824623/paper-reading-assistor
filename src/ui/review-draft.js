@@ -10,11 +10,24 @@ export const REVIEW_FIELD_LABELS = {
   takeaways: '研究收获',
   gaps: '待解空白',
 };
-export const QUOTA_WARNING = '本地草稿缓存已满，正在写入数据库，请稍候再刷新';
+export const QUOTA_WARNING = '浏览器本地草稿空间已满，正在直接写入数据库，请勿强制刷新';
 
 const MAX_DRAFTS = 12;
 let localUnprotectedSeq = 0;
 const unprotectedSeqByPaper = new Map();
+const activeReviewEditorFlushers = new Set();
+
+export function registerReviewEditorFlusher(fn) {
+  if (typeof fn !== 'function') return () => {};
+  activeReviewEditorFlushers.add(fn);
+  return () => activeReviewEditorFlushers.delete(fn);
+}
+
+export function flushAllActiveReviewEditors() {
+  for (const fn of [...activeReviewEditorFlushers]) {
+    try { fn(); } catch {}
+  }
+}
 
 function defaultStorage() {
   try {
@@ -378,4 +391,62 @@ export async function reconcilePendingReviewDrafts(storeInstance, options = {}) 
     await Promise.all(durablePromises);
   }
   return { applied, conflicts, cleaned };
+}
+
+// Single-flight 0ms microtask autosave scheduler when localStorage quota is full (`saved === false`),
+// preventing both the 550ms dead-wait data loss window and concurrent IndexedDB write storms (fixes P1-11).
+export function createImmediateSingleFlightCommitter(commitFn) {
+  let microtaskQueued = false;
+  let inFlightPromise = null;
+  let pendingFollowUp = false;
+  let disposed = false;
+
+  const runCommit = () => {
+    if (disposed) return;
+    if (inFlightPromise) {
+      pendingFollowUp = true;
+      return;
+    }
+    let durable = null;
+    try {
+      durable = commitFn();
+    } catch {
+      return;
+    }
+    if (durable && typeof durable.then === 'function') {
+      const p = Promise.resolve(durable).finally(() => {
+        if (inFlightPromise === p) inFlightPromise = null;
+        if (pendingFollowUp && !disposed) {
+          pendingFollowUp = false;
+          runCommit();
+        }
+      });
+      inFlightPromise = p;
+    }
+  };
+
+  return {
+    triggerImmediate() {
+      if (disposed) return;
+      if (inFlightPromise) {
+        pendingFollowUp = true;
+        return;
+      }
+      if (microtaskQueued) return;
+      microtaskQueued = true;
+      queueMicrotask(() => {
+        microtaskQueued = false;
+        runCommit();
+      });
+    },
+    flushSync() {
+      microtaskQueued = false;
+      pendingFollowUp = false;
+      try { commitFn(); } catch {}
+    },
+    dispose() {
+      disposed = true;
+      pendingFollowUp = false;
+    },
+  };
 }

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DRAFT_PREFIX,
+  QUOTA_WARNING,
   stageReviewDraftField,
   markReviewDraftInFlight,
   acknowledgeReviewDraft,
@@ -11,6 +12,7 @@ import {
   dismissReviewDraftConflicts,
   reconcilePendingReviewDrafts,
   readReviewDraft,
+  createImmediateSingleFlightCommitter,
 } from '../src/ui/review-draft.js';
 
 function createMemoryStorage({ quotaChars = Infinity } = {}) {
@@ -178,4 +180,38 @@ test('quota exhaustion evicts stale draft keys first, and marks unprotectedPendi
 
   clearUnprotectedReviewDraft('p2', blocked.unprotectedToken);
   assert.equal(hasUnprotectedReviewDrafts(), false);
+});
+
+test('P1-11 createImmediateSingleFlightCommitter fires at 0ms microtask and coalesces concurrent bursts without write storm', async () => {
+  assert.match(QUOTA_WARNING, /请勿强制刷新/);
+  let callCount = 0;
+  const resolvers = [];
+  const committer = createImmediateSingleFlightCommitter(() => {
+    callCount++;
+    return new Promise(resolve => resolvers.push(resolve));
+  });
+
+  // Burst 1: 4 rapid keystrokes in the same tick coalesce into 1 microtask save
+  committer.triggerImmediate();
+  committer.triggerImmediate();
+  committer.triggerImmediate();
+  committer.triggerImmediate();
+  assert.equal(callCount, 0);
+  await Promise.resolve();
+  assert.equal(callCount, 1);
+
+  // Burst 2: 5 more keystrokes while IndexedDB save #1 is still in flight -> 0 concurrent writes, 1 follow-up queued
+  for (let i = 0; i < 5; i++) committer.triggerImmediate();
+  await Promise.resolve();
+  assert.equal(callCount, 1);
+
+  // Save #1 finishes -> coalesced save #2 fires automatically!
+  resolvers.shift()();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(callCount, 2);
+
+  // Save #2 finishes with no further edits -> idle
+  resolvers.shift()();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(callCount, 2);
 });

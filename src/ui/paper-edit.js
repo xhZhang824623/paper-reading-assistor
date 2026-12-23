@@ -7,6 +7,8 @@ import { fetchMetadata, findExistingPaperByMeta, updatePaper } from './import.js
 import { splitTags } from '../state/migrate.js';
 import { $, html, modal, closeModal, confirmDialog, toast } from './dom.js';
 import { clearReviewDraft } from './review-draft.js';
+import { purgePipCardsForPaper } from './pip-cards.js';
+import { purgeCommandCacheForPaper } from './command-palette.js';
 
 export function statusOptions(current) {
   return Object.entries(PAPER_STATUS).map(([v, label]) => html`<option value="${v}" ${v === current ? 'selected' : ''}>${label}</option>`);
@@ -167,6 +169,8 @@ export async function deletePaperFlow(paperId) {
   try {
     if (store.state.papers.some(x => x.id === paperId)) throw new Error('仍有引用');
     clearReviewDraft(paperId);
+    purgePipCardsForPaper(paperId);
+    purgeCommandCacheForPaper(paperId);
     if (!local) await dbDeletePaperFiles(paperId, etag, thumbs);
     toast('已删除', { type: 'ok' });
   } catch {

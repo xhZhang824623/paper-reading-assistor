@@ -175,6 +175,7 @@ export function debounce(fn, ms) {
   let t = null;
   const wrapped = (...args) => { clearTimeout(t); t = setTimeout(() => { t = null; fn(...args); }, ms); };
   wrapped.flush = (...args) => { if (t) { clearTimeout(t); t = null; fn(...args); } };
+  wrapped.cancel = () => { if (t) { clearTimeout(t); t = null; } };
   wrapped.pending = () => t !== null;
   return wrapped;
 }

@@ -44,7 +44,12 @@ export class PdfView {
     const data = await blob.arrayBuffer();
     if (this.destroyed) return;
     this.loadingTask = pdfjsLib.getDocument({ data });
-    this.doc = await this.loadingTask.promise;
+    try {
+      this.doc = await this.loadingTask.promise;
+    } catch (err) {
+      if (this.destroyed) return;
+      throw err;
+    }
     if (this.destroyed) return;
     this.zoom = zoom || 'auto';
     const wrap = document.createElement('div');
@@ -53,7 +58,13 @@ export class PdfView {
     this.container.append(wrap);
     this.wrap = wrap;
     for (let i = 1; i <= this.doc.numPages; i++) {
-      const proxy = await this.doc.getPage(i);
+      let proxy;
+      try {
+        proxy = await this.doc.getPage(i);
+      } catch (err) {
+        if (this.destroyed) return;
+        throw err;
+      }
       if (this.destroyed) return;
       const vp = proxy.getViewport({ scale: 1 });
       const el = document.createElement('div');

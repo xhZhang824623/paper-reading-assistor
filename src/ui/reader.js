@@ -5,6 +5,7 @@ import {
   updatePager,
   bindPaging,
   renderFilmstripCards,
+  scrollFilmstripToPage,
 } from './reader-controls.js';
 import { listeners } from './controls.js';
 import { placeTools } from './reading-model.js';
@@ -51,10 +52,31 @@ import { createSplitReader } from './split-reader.js';
 import { openCommandPalette } from './command-palette.js';
 
 let R = null;
+let readerLoadSeq = 0;
 const narrow = matchMedia('(max-width: 960px)');
 
 const notesFor = id => store.state.notes.filter(n => n.paperId === id);
+const unclearEventsFor = id => (store.state.events || []).filter(e => e.paperId === id && e.feedback === 'unclear');
 const textOf = paper => paper.excerptText || (paper.demo ? DEMO_TEXT : '');
+
+function captureReaderTask() {
+  if (!R) return null;
+  return {
+    reader: R,
+    seq: R.loadSeq,
+    paper: R.paper,
+    paperId: R.paper?.id,
+    paperTitle: R.paper?.title,
+    pdf: R.pdf,
+  };
+}
+
+function isReaderTaskAlive(snap, requirePdf = true) {
+  if (!snap || !R) return false;
+  if (R !== snap.reader || R.loadSeq !== snap.seq || R.paper?.id !== snap.paperId) return false;
+  if (requirePdf && (!snap.pdf || snap.pdf.destroyed || R.pdf !== snap.pdf)) return false;
+  return true;
+}
 
 export function getActiveReaderController() {
   return R;
@@ -62,6 +84,12 @@ export function getActiveReaderController() {
 
 export function getActivePdfIfMatches(paperId) {
   return R && R.paper?.id === paperId && R.pdf ? R.pdf : null;
+}
+
+export function dismissActiveSheetsForPip() {
+  if (!R) return;
+  setPanel();
+  if (R.sheetOpen) toggleAssistant(false);
 }
 
 export function jumpActiveReaderToCard(card) {
@@ -89,10 +117,22 @@ export function triggerActivePipCropMode() {
 }
 
 export function triggerActiveSplitView(paperId = null, page = null) {
-  if (!R?.split) return;
-  if (paperId) R.split.open(paperId, page);
-  else R.split.toggle();
+  return runSplitToggle(paperId, page);
+}
+
+async function runSplitToggle(paperId = null, page = null) {
+  if (!R?.split) return false;
+  const reader = R;
+  const task = paperId ? R.split.open(paperId, page) : R.split.toggle();
   syncSplitLayout();
+  try {
+    await task;
+  } catch (err) {
+    console.error(err);
+  } finally {
+    if (R === reader) syncSplitLayout();
+  }
+  return R === reader && R.split ? R.split.isOpen() : false;
 }
 
 export async function show(container, { id, sub = null, target = null }) {
@@ -109,8 +149,10 @@ export async function show(container, { id, sub = null, target = null }) {
   store.save();
 
   const prefs = readV4Prefs();
+  const loadSeq = ++readerLoadSeq;
 
   R = {
+    loadSeq,
     paper,
     container,
     view: paper.demo ? 'text' : paper.hasPdf ? 'pdf' : 'text',
@@ -121,9 +163,14 @@ export async function show(container, { id, sub = null, target = null }) {
     sheetOpen: false, // Chromeless V4: floating glass sheet closed by default so 95%+ canvas belongs to paper & PiP!
     filmstripOpen: !!prefs.filmstripOpen,
     filmThumbs: new Map(),
+    filmQueue: [],
+    filmInFlight: new Set(),
+    filmObserver: null,
     sectionByPage: new Map(),
     pipCropMode: false,
     regionMode: false,
+    cropGestureCtrl: null,
+    regionBox: null,
     off: [],
     assistant: null,
     text: '',
@@ -221,8 +268,7 @@ export async function show(container, { id, sub = null, target = null }) {
   if (window.__v4PendingSplit) {
     const sp = window.__v4PendingSplit;
     window.__v4PendingSplit = null;
-    await R.split.open(sp.paperId, sp.page);
-    syncSplitLayout();
+    await runSplitToggle(sp.paperId, sp.page);
   }
 
   const parts = location.hash.split('/');
@@ -278,6 +324,9 @@ export async function show(container, { id, sub = null, target = null }) {
 
 export async function destroy() {
   if (!R) return;
+  cancelCropMode();
+  disconnectFilmstripObserver(R);
+  onSelectionChangeDebounced.cancel();
   savePosition.flush && savePosition.flush();
   clearTimeout(R.searchTimer);
   document.body.dataset.theme = store.state.settings.theme || 'light';
@@ -372,36 +421,156 @@ function syncCurrentSectionBadge() {
   }
 }
 
+function disconnectFilmstripObserver(reader = R) {
+  if (!reader) return;
+  if (reader.filmObserver) {
+    reader.filmObserver.disconnect();
+    reader.filmObserver = null;
+  }
+  reader.filmQueue.length = 0;
+}
+
+function insertFilmThumbDom(num, url) {
+  const card = $(`#filmstripTrack [data-film-page="${num}"]`);
+  if (!card) return;
+  const existingImg = $('img.film-thumb', card);
+  if (existingImg) {
+    if (existingImg.getAttribute('src') !== url) existingImg.src = url;
+    return;
+  }
+  const wrap = document.createElement('div');
+  wrap.className = 'film-thumb-wrap';
+  const img = document.createElement('img');
+  img.className = 'film-thumb';
+  img.src = url;
+  img.alt = `P.${String(num).padStart(2, '0')}`;
+  wrap.append(img);
+  const top = $('.film-top', card);
+  if (top) top.after(wrap);
+  else card.prepend(wrap);
+}
+
+function enqueueFilmPages(pages, front = false) {
+  if (!R?.pdf || !R.filmstripOpen) return;
+  const total = R.pdf.pageCount;
+  const items = front ? [...pages].reverse() : pages;
+  for (const rawNum of items) {
+    const num = Number(rawNum);
+    if (!Number.isInteger(num) || num < 1 || num > total) continue;
+    if (R.filmThumbs.has(num) || R.filmInFlight.has(num)) continue;
+    const existingIdx = R.filmQueue.indexOf(num);
+    if (front) {
+      if (existingIdx >= 0) R.filmQueue.splice(existingIdx, 1);
+      R.filmQueue.unshift(num);
+    } else if (existingIdx < 0) {
+      R.filmQueue.push(num);
+    }
+  }
+  pumpFilmThumbQueue();
+}
+
+function pumpFilmThumbQueue() {
+  const snap = captureReaderTask();
+  if (!snap?.pdf || !snap.reader.filmstripOpen) return;
+  const MAX_CONCURRENCY = 2;
+  while (snap.reader.filmInFlight.size < MAX_CONCURRENCY && snap.reader.filmQueue.length > 0) {
+    const num = snap.reader.filmQueue.shift();
+    if (!num || snap.reader.filmThumbs.has(num) || snap.reader.filmInFlight.has(num)) continue;
+    snap.reader.filmInFlight.add(num);
+    (async () => {
+      try {
+        const url = await snap.pdf.renderPageImage(num, { maxWidth: 210, quality: 0.62 });
+        if (!url || !isReaderTaskAlive(snap)) return;
+        snap.reader.filmThumbs.set(num, url);
+        insertFilmThumbDom(num, url);
+      } catch {} finally {
+        snap.reader.filmInFlight.delete(num);
+        if (isReaderTaskAlive(snap) && snap.reader.filmstripOpen) {
+          pumpFilmThumbQueue();
+        }
+      }
+    })();
+  }
+}
+
+function scheduleVisibleAndNeighborFilmThumbs(centerPage = null) {
+  if (!R?.pdf || !R.filmstripOpen) return;
+  const total = R.pdf.pageCount;
+  const cur = Math.min(total, Math.max(1, Number(centerPage || R.pdf.current) || 1));
+  const priority = [cur];
+  for (let d = 1; d <= 5; d++) {
+    if (cur - d >= 1) priority.push(cur - d);
+    if (cur + d <= total) priority.push(cur + d);
+  }
+  const track = $('#filmstripTrack');
+  if (track && track.clientWidth > 0) {
+    const minX = track.scrollLeft - 380;
+    const maxX = track.scrollLeft + track.clientWidth + 380;
+    for (const card of $$('.filmstrip-card[data-film-page]', track)) {
+      if (card.offsetLeft + card.offsetWidth >= minX && card.offsetLeft <= maxX) {
+        const p = Number(card.dataset.filmPage);
+        if (p && !priority.includes(p)) priority.push(p);
+      }
+    }
+  }
+  enqueueFilmPages(priority, true);
+
+  // For moderate-length papers (<= 60 pages), pre-warm remaining pages at low priority in background;
+  // for 60+ / 100+ page long PDFs, rely strictly on IntersectionObserver + scroll + current-page neighborhood!
+  if (total <= 60) {
+    const rest = [];
+    for (let i = 1; i <= total; i++) {
+      if (!R.filmThumbs.has(i)) rest.push(i);
+    }
+    enqueueFilmPages(rest, false);
+  }
+}
+
+function setupFilmstripLazyObserver() {
+  if (!R?.pdf) return;
+  disconnectFilmstripObserver(R);
+  if (!R.filmstripOpen) return;
+  const track = $('#filmstripTrack');
+  if (!track) return;
+  const snap = captureReaderTask();
+  if (typeof IntersectionObserver !== 'undefined') {
+    R.filmObserver = new IntersectionObserver(entries => {
+      if (!isReaderTaskAlive(snap) || !snap.reader.filmstripOpen) return;
+      const incoming = [];
+      for (const en of entries) {
+        if (en.isIntersecting) {
+          const num = Number(en.target.dataset.filmPage);
+          if (num && !snap.reader.filmThumbs.has(num)) incoming.push(num);
+        }
+      }
+      if (incoming.length) enqueueFilmPages(incoming, true);
+    }, { root: track, rootMargin: '0px 380px' });
+    for (const card of $$('.filmstrip-card[data-film-page]', track)) {
+      const num = Number(card.dataset.filmPage);
+      if (num && !R.filmThumbs.has(num)) R.filmObserver.observe(card);
+    }
+  }
+}
+
 function refreshFilmstrip() {
   if (!R?.pdf) return;
+  const track = $('#filmstripTrack');
+  const prevScroll = track ? track.scrollLeft : 0;
   renderFilmstripCards({
     pdf: R.pdf,
     notes: notesFor(R.paper.id),
+    unclearEvents: unclearEventsFor(R.paper.id),
     pinnedPages: getPinnedPagesForPaper(R.paper.id),
     sectionByPage: R.sectionByPage,
     thumbCache: R.filmThumbs,
   });
-  if (R.filmstripOpen) hydrateFilmstripThumbs();
-}
-
-async function hydrateFilmstripThumbs() {
-  if (!R?.pdf || !R.filmstripOpen) return;
-  const reader = R;
-  const pdf = reader.pdf;
-  const maxThumbPages = Math.min(pdf.pageCount, 24);
-  for (let num = 1; num <= maxThumbPages; num++) {
-    if (R !== reader || !reader.filmstripOpen || pdf.destroyed) return;
-    if (reader.filmThumbs.has(num)) continue;
-    try {
-      const url = await pdf.renderPageImage(num, { maxWidth: 210, quality: 0.62 });
-      if (!url || R !== reader || pdf.destroyed) return;
-      reader.filmThumbs.set(num, url);
-      const card = $(`#filmstripTrack [data-film-page="${num}"]`);
-      if (card && !$('.film-thumb-wrap', card)) {
-        const top = $('.film-top', card);
-        if (top) top.insertAdjacentHTML('afterend', `<div class="film-thumb-wrap"><img class="film-thumb" src="${url}" alt="P.${String(num).padStart(2, '0')}"></div>`);
-      }
-    } catch {}
+  if (track && prevScroll > 0) track.scrollLeft = prevScroll;
+  if (R.filmstripOpen) {
+    scrollFilmstripToPage(R.pdf.current);
+    setupFilmstripLazyObserver();
+    scheduleVisibleAndNeighborFilmThumbs(R.pdf.current);
+  } else {
+    disconnectFilmstripObserver(R);
   }
 }
 
@@ -417,8 +586,10 @@ function toggleFilmstrip(forceOpen = null) {
   if (btn) btn.setAttribute('aria-expanded', String(R.filmstripOpen));
   if (R.filmstripOpen) {
     refreshFilmstrip();
-    const curCard = $(`#filmstripTrack [data-film-page="${R.pdf.current}"]`);
-    curCard?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    scrollFilmstripToPage(R.pdf.current);
+    scheduleVisibleAndNeighborFilmThumbs(R.pdf.current);
+  } else {
+    disconnectFilmstripObserver(R);
   }
 }
 
@@ -478,6 +649,7 @@ async function showDoc() {
     R.pdf = new PdfView(doc, {
       onPageChange: () => {
         updatePager(R.pdf);
+        if (R?.filmstripOpen) scheduleVisibleAndNeighborFilmThumbs(R.pdf.current);
         syncCurrentSectionBadge();
         R.assistant.updateContext();
         savePosition();
@@ -961,6 +1133,7 @@ function readSelection() {
 }
 
 function showToolbar(rect) {
+  if (!R || !$('#popover')?.hidden || !$('#cmdPalette')?.hidden || $('#modal')?.open) return;
   const tb = $('#selToolbar');
   R.assistant.updateContext();
   tb.hidden = false;
@@ -973,30 +1146,63 @@ function showToolbar(rect) {
 function hideToolbar() { const tb = $('#selToolbar'); if (tb) tb.hidden = true; }
 
 function clearSelection() {
-  R.sel = null;
+  if (R) R.sel = null;
   window.getSelection()?.removeAllRanges();
   hideToolbar();
-  R.assistant.updateContext();
+  R?.assistant?.updateContext();
 }
 
-const onSelectionChange = debounce(() => {
+function isFocusInsideOverlayInput() {
+  const ae = document.activeElement;
+  if (!ae || ae === document.body || ae === document.documentElement) return false;
+  return Boolean(ae.closest('#popover, #assistant, #selToolbar, dialog, #cmdPalette'));
+}
+
+const onSelectionChangeDebounced = debounce(() => {
   if (!R) return;
-  if ($('#modal').open || R.disposeEdit || R.pipCropMode || R.regionMode) return;
+  if ($('#modal')?.open || !$('#popover')?.hidden || !$('#cmdPalette')?.hidden || R.disposeEdit || R.pipCropMode || R.regionMode) {
+    hideToolbar();
+    return;
+  }
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed) {
-    if (!$('#selToolbar').hidden) hideToolbar();
+    hideToolbar();
+    if (!isFocusInsideOverlayInput()) {
+      R.sel = null;
+      R.assistant?.updateContext();
+    }
     return;
   }
   const info = readSelection();
   if (info) { R.sel = info; showToolbar(info.bounding); }
 }, 120);
 
+function onSelectionChange() {
+  if (!R) return;
+  if ($('#modal')?.open || R.disposeEdit || R.pipCropMode || R.regionMode) return;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed) {
+    onSelectionChangeDebounced.cancel();
+    hideToolbar();
+    if (!isFocusInsideOverlayInput()) {
+      R.sel = null;
+      R.assistant?.updateContext();
+    }
+    return;
+  }
+  if (!$('#popover')?.hidden || !$('#cmdPalette')?.hidden) {
+    hideToolbar();
+    return;
+  }
+  onSelectionChangeDebounced();
+}
+
 function onMouseUp(e) {
   if (!e.target || e.target.nodeType !== 1) return;
   if (!R || R.pipCropMode || R.regionMode) return;
   if (R.disposeEdit || e.target.closest('#selToolbar, #popover, dialog, .assistant, .dynamic-island, .pdf-panel, .pip-card, #cmdPalette')) return;
   setTimeout(() => {
-    if (!R) return;
+    if (!R || !$('#popover')?.hidden || !$('#cmdPalette')?.hidden) return;
     const sel = readSelection();
     if (sel) { R.sel = sel; showToolbar(sel.bounding); touchSession(store.state, R.paper.id); }
     else { R.sel = null; hideToolbar(); R.assistant.updateContext(); }
@@ -1140,6 +1346,8 @@ function addNote(type, sel, text, color = 'yellow') {
 }
 
 function placePopover(rect) {
+  onSelectionChangeDebounced.cancel();
+  hideToolbar();
   const pop = $('#popover');
   pop.hidden = false;
   const w = pop.offsetWidth || 440, h = pop.offsetHeight || 200;
@@ -1315,6 +1523,7 @@ function navigatePdf(page, { rect = null, yRatio = 0, recordHistory = false } = 
     flashRegion(page, rect);
   } else pdf.goTo(page, yRatio);
   updatePager(pdf);
+  if (R.filmstripOpen) scheduleVisibleAndNeighborFilmThumbs(pdf.current);
   syncCurrentSectionBadge();
 }
 
@@ -1451,13 +1660,15 @@ function referenceAtClick(e) {
 }
 
 async function previewReference(ref, rect) {
+  const snap = captureReaderTask();
+  if (!snap?.pdf) return;
   const pop = $('#popover');
   render(pop, html`<div class="pop-head">正在查找 ${ref.raw}…<button class="icon-btn" data-close aria-label="关闭">×</button></div>`);
   placePopover(rect);
   const close = $('[data-close]', pop);
   close.onclick = hidePopover;
   const pages = await documentPages();
-  if (!close.isConnected) return;
+  if (!isReaderTaskAlive(snap) || !close.isConnected) return;
   const bib = ref.kind === 'bib';
   const entries = bib ? findBibEntries(pages, ref.nums) : [];
   const target = bib ? null : findTargetCaption(pages, ref);
@@ -1478,12 +1689,14 @@ async function previewReference(ref, rect) {
     $('[data-close]', pop).onclick = hidePopover;
     if (!entry) return;
     $$('[data-ref]', pop).forEach(b => b.onclick = () => showEntry(entries.find(item => item.num === Number(b.dataset.ref))));
-    $('[data-ref-jump]', pop).onclick = () => { hidePopover(); navigatePdf(entry.page, entry); };
+    $('[data-ref-jump]', pop).onclick = () => { hidePopover(); if (isReaderTaskAlive(snap)) navigatePdf(entry.page, entry); };
     const pinBtn = $('[data-ref-pin]', pop);
     if (pinBtn) pinBtn.onclick = async () => {
       hidePopover();
-      const img = await R.pdf?.renderPageImage(entry.page, { maxWidth: 960, quality: 0.8 });
-      pinWholePage({ paper: R.paper, page: entry.page, imageDataUrl: img || '', sectionLabel: ref.label });
+      if (!isReaderTaskAlive(snap)) return;
+      const img = await snap.pdf.renderPageImage(entry.page, { maxWidth: 960, quality: 0.8 });
+      if (!isReaderTaskAlive(snap)) return;
+      pinWholePage({ paper: snap.paper, page: entry.page, imageDataUrl: img || '', sectionLabel: ref.label });
       refreshFilmstrip();
     };
     if (bib) $('[data-ref-ai]', pop).onclick = () => {
@@ -1541,6 +1754,25 @@ function jumpText(anchor, quote) {
 }
 
 // ---------- ④ Region Crop-to-PiP (框选钉图) & AI Screenshot Capture ----------
+function abortActiveCropGesture(reader = R) {
+  if (!reader) return;
+  if (reader.cropGestureCtrl) {
+    reader.cropGestureCtrl.abort();
+    reader.cropGestureCtrl = null;
+  }
+  if (reader.regionBox) {
+    reader.regionBox.remove();
+    reader.regionBox = null;
+  }
+}
+
+export function cancelCropMode() {
+  if (!R) return;
+  abortActiveCropGesture(R);
+  if (R.pipCropMode) setPipCropMode(false);
+  if (R.regionMode) setRegionMode(false);
+}
+
 function setPipCropMode(on) {
   if (!R) return;
   if (on && (R.view !== 'pdf' || !R.pdf)) { toast('框选钉图仅在 PDF 阅读器中可用'); return; }
@@ -1560,9 +1792,8 @@ function setPipCropMode(on) {
   if (R.pipCropMode) {
     clearSelection();
     hidePopover();
-  } else if (R.regionBox) {
-    R.regionBox.remove();
-    R.regionBox = null;
+  } else {
+    abortActiveCropGesture(R);
   }
 }
 
@@ -1585,9 +1816,8 @@ function setRegionMode(on) {
   if (R.regionMode) {
     clearSelection();
     hidePopover();
-  } else if (R.regionBox) {
-    R.regionBox.remove();
-    R.regionBox = null;
+  } else {
+    abortActiveCropGesture(R);
   }
 }
 
@@ -1612,14 +1842,23 @@ function regionPointerDown(e) {
   if (!R || (!R.regionMode && !R.pipCropMode) || e.button !== 0) return;
   const pageEl = e.target.closest('#doc .pdf-page');
   if (!pageEl) return;
+  const snap = captureReaderTask();
+  if (!snap?.pdf) return;
   const isPip = R.pipCropMode;
+  const activePointerId = e.pointerId;
   e.preventDefault();
+
+  abortActiveCropGesture(R);
+  const ctrl = new AbortController();
+  const { signal } = ctrl;
+  R.cropGestureCtrl = ctrl;
+
   const pr = pageEl.getBoundingClientRect();
   const box = document.createElement('div');
   box.className = 'region-box' + (isPip ? ' pip-crop-box' : '');
   pageEl.append(box);
-  if (R.regionBox) R.regionBox.remove();
   R.regionBox = box;
+
   const start = { x: e.clientX - pr.left, y: e.clientY - pr.top };
   const update = ev => {
     const x = Math.max(0, Math.min(pr.width, ev.clientX - pr.left));
@@ -1633,48 +1872,94 @@ function regionPointerDown(e) {
     return { x: l / pr.width, y: t / pr.height, w: w / pr.width, h: h / pr.height, px: { l, t, w, h } };
   };
   update(e);
-  const move = ev => update(ev);
-  const up = async ev => {
-    document.removeEventListener('pointermove', move);
-    document.removeEventListener('pointerup', up);
+
+  let settled = false;
+  const cancelGesture = () => {
+    if (settled) return;
+    settled = true;
+    ctrl.abort();
+    box.remove();
+    if (R === snap.reader) {
+      if (R.cropGestureCtrl === ctrl) R.cropGestureCtrl = null;
+      if (R.regionBox === box) R.regionBox = null;
+      cancelCropMode();
+    }
+  };
+  signal.addEventListener('abort', () => {
+    settled = true;
+    box.remove();
+  });
+
+  document.addEventListener('pointermove', ev => {
+    if (settled || !isReaderTaskAlive(snap)) {
+      cancelGesture();
+      return;
+    }
+    if (activePointerId !== undefined && ev.pointerId !== undefined && ev.pointerId !== activePointerId) return;
+    update(ev);
+  }, { signal });
+
+  document.addEventListener('pointercancel', cancelGesture, { signal });
+  window.addEventListener('blur', cancelGesture, { signal });
+  document.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancelGesture();
+    }
+  }, { signal, capture: true });
+
+  document.addEventListener('pointerup', async ev => {
+    if (settled || !isReaderTaskAlive(snap)) {
+      cancelGesture();
+      return;
+    }
+    if (activePointerId !== undefined && ev.pointerId !== undefined && ev.pointerId !== activePointerId) return;
+    settled = true;
     const rect = update(ev);
+    ctrl.abort();
+    if (R === snap.reader && R.cropGestureCtrl === ctrl) R.cropGestureCtrl = null;
     if (rect.px.w < 12 || rect.px.h < 12) {
       box.remove();
-      R.regionBox = null;
+      if (R === snap.reader && R.regionBox === box) R.regionBox = null;
       return;
     }
     const pageNum = Number(pageEl.dataset.page);
     if (isPip) {
       setPipCropMode(false);
-      await captureRegionToPip(pageNum, rect, box);
+      await captureRegionToPip(snap, pageNum, rect, box);
     } else {
       setRegionMode(false);
-      R.regionBox = box;
-      await attachRegion(pageNum, rect, box);
+      await attachRegion(snap, pageNum, rect, box);
     }
-  };
-  document.addEventListener('pointermove', move);
-  document.addEventListener('pointerup', up);
+  }, { signal });
 }
 
-async function captureRegionToPip(page, rect, box) {
+async function captureRegionToPip(snap, page, rect, box) {
+  if (!isReaderTaskAlive(snap)) {
+    box.remove();
+    return;
+  }
   const normRect = normalizeCropRect(rect);
   let dataUrl = null;
   try {
-    await R.pdf.ensurePageLines(page);
-    dataUrl = await R.pdf.renderRegion(page, normRect || rect, { targetWidth: 960 });
+    await snap.pdf.ensurePageLines(page);
+    if (!isReaderTaskAlive(snap)) { box.remove(); return; }
+    dataUrl = await snap.pdf.renderRegion(page, normRect || rect, { targetWidth: 960 });
   } catch (err) { console.error(err); }
   box.remove();
-  if (R) R.regionBox = null;
-  if (!R || !dataUrl) {
+  if (R === snap.reader && R.regionBox === box) R.regionBox = null;
+  if (!isReaderTaskAlive(snap)) return;
+  if (!dataUrl) {
     toast('框选裁切失败，请重试', { type: 'error' });
     return;
   }
   // Compress to compact JPEG/PNG dataURL so localStorage caching stays sleek & fast
   const compactImg = await makeThumb(dataUrl, 760, 0.86) || dataUrl;
+  if (!isReaderTaskAlive(snap)) return;
   const caption = detectNearbyCaption(page, normRect || rect);
   pinRegionCrop({
-    paper: R.paper,
+    paper: snap.paper,
     page,
     rect: normRect || { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
     imageDataUrl: compactImg,
@@ -1685,17 +1970,22 @@ async function captureRegionToPip(page, rect, box) {
   flashRegion(page, normRect || rect);
 }
 
-async function attachRegion(page, rect, box) {
+async function attachRegion(snap, page, rect, box) {
+  if (!isReaderTaskAlive(snap)) {
+    box.remove();
+    return;
+  }
   let dataUrl = null;
-  try { dataUrl = await R.pdf.renderRegion(page, rect); } catch (err) { console.error(err); }
+  try { dataUrl = await snap.pdf.renderRegion(page, rect); } catch (err) { console.error(err); }
   box.remove();
-  if (R) R.regionBox = null;
-  if (!R) return;
+  if (R === snap.reader && R.regionBox === box) R.regionBox = null;
+  if (!isReaderTaskAlive(snap)) return;
   if (!dataUrl) { toast('截图失败', { type: 'error' }); return; }
   const thumb = await makeThumb(dataUrl, 360);
+  if (!isReaderTaskAlive(snap)) return;
   const anchor = { kind: 'pdf', page, quote: '', prefix: '', suffix: '', rects: [{ x: rect.x, y: rect.y, w: rect.w, h: rect.h }], region: true };
   ensureAssistant();
-  R.assistant.attachImage({ dataUrl, thumb, anchor, page, pageText: R.pdf.pageText(page) });
+  snap.reader.assistant.attachImage({ dataUrl, thumb, anchor, page, pageText: snap.pdf.pageText(page) });
   flashRegion(page, rect);
 }
 
@@ -1809,7 +2099,7 @@ function wire() {
     if (rm && !e.target.closest('#readMore summary') && !e.target.closest('#readMore .menu')) rm.open = false;
   });
   $('#drawerShade').onclick = () => { setPanel(); toggleAssistant(false); };
-  $('#cancelCropModeBtn').onclick = () => { setPipCropMode(false); setRegionMode(false); };
+  $('#cancelCropModeBtn').onclick = () => cancelCropMode();
   $('#editMeta').onclick = () => { $('#readMore').open = false; $('#rTitle').click(); };
   $('#pinReviewBtn').onclick = () => {
     $('#readMore').open = false;
@@ -1824,20 +2114,26 @@ function wire() {
     };
   });
 
-  // Filmstrip toggle & filmstrip card clicks / whole-page pins
+  // Filmstrip toggle, scroll lazy loading & filmstrip card clicks / whole-page pins
   $('#filmstripToggle').onclick = () => toggleFilmstrip();
+  on($('#filmstripTrack'), 'scroll', debounce(() => {
+    if (R?.filmstripOpen && R?.pdf) scheduleVisibleAndNeighborFilmThumbs(R.pdf.current);
+  }, 50), { passive: true });
   $('#filmstripTrack').onclick = async e => {
     const pinBtn = e.target.closest('[data-pin-page]');
     if (pinBtn) {
       e.stopPropagation();
       const pageNum = Number(pinBtn.dataset.pinPage);
-      if (!R?.pdf || !Number.isInteger(pageNum)) return;
-      const img = await R.pdf.renderPageImage(pageNum, { maxWidth: 960, quality: 0.82 });
+      const snap = captureReaderTask();
+      if (!snap?.pdf || !Number.isInteger(pageNum)) return;
+      const sectionLabel = snap.reader.sectionByPage.get(pageNum) || '';
+      const img = await snap.pdf.renderPageImage(pageNum, { maxWidth: 960, quality: 0.82 });
+      if (!isReaderTaskAlive(snap)) return;
       pinWholePage({
-        paper: R.paper,
+        paper: snap.paper,
         page: pageNum,
         imageDataUrl: img || '',
-        sectionLabel: R.sectionByPage.get(pageNum) || '',
+        sectionLabel: snap.reader.sectionByPage.get(pageNum) || sectionLabel,
       });
       refreshFilmstrip();
       return;
@@ -1950,10 +2246,7 @@ function wirePanels() {
 
 function wireLayout(on) {
   $('#pipCropBtn').onclick = () => setPipCropMode(!R.pipCropMode);
-  $('#splitViewBtn').onclick = async () => {
-    await R.split.toggle();
-    syncSplitLayout();
-  };
+  $('#splitViewBtn').onclick = () => runSplitToggle();
   $('#regionBtn').onclick = () => {
     $('#readMore').open = false;
     setRegionMode(!R.regionMode);
@@ -1980,10 +2273,10 @@ function wireLayout(on) {
 
 function onKey(e) {
   if (!R || R.disposeEdit || $('#modal').open || !$('#cmdPalette').hidden) return;
-  // ⌘⇧S / Ctrl+Shift+S -> Toggle Dual-Paper Frameless Split View
+  // ⌘⇧S / Ctrl+Shift+S -> Toggle Dual-Paper Frameless Split View (unified Promise contract)
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 's') {
     e.preventDefault();
-    R.split.toggle().then(() => syncSplitLayout());
+    runSplitToggle();
     return;
   }
   if (!$('#modal').open && R.view === 'pdf' && (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'f') {
@@ -1992,10 +2285,19 @@ function onKey(e) {
     return;
   }
   if (e.key === 'Escape' && $('#readMore').open) { $('#readMore').open = false; $('#readMore summary').focus(); return; }
-  if (e.key === 'Escape' && (R.pipCropMode || R.regionMode)) { setPipCropMode(false); setRegionMode(false); return; }
+  if (e.key === 'Escape' && (R.pipCropMode || R.regionMode)) { e.preventDefault(); cancelCropMode(); return; }
   if (e.key === 'Escape' && (!$('#searchPanel').hidden || !$('#outlinePanel').hidden)) { setPanel(); return; }
-  if (e.key === 'Escape' && !$('#selToolbar').hidden) { clearSelection(); return; }
-  if (e.key === 'Escape' && !$('#popover').hidden) { hidePopover(); return; }
+  if (e.key === 'Escape' && !$('#popover').hidden) {
+    e.preventDefault();
+    hidePopover();
+    clearSelection();
+    return;
+  }
+  if (e.key === 'Escape' && !$('#selToolbar').hidden) {
+    e.preventDefault();
+    clearSelection();
+    return;
+  }
   if (e.key === 'Escape' && R.focus) { R.focus = false; applyLayout(); return; }
   if (e.key === 'Escape' && R.sheetOpen) { toggleAssistant(false); return; }
   if (e.key === 'Escape' && R.filmstripOpen) { toggleFilmstrip(false); return; }

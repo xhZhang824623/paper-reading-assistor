@@ -1931,6 +1931,384 @@ class Browser(unittest.TestCase):
             self.assertEqual(rb_check['takeaways'], 'Added in V4 Chromeless')
             self.assertEqual(rb_check['term'], 'SE(3) Invariance')
 
+    def test_v4_8_family_a_pip_durability_caption_drawer_orphan_and_quota(self):
+        """Family A (P1-1, P1-2, P1-9, P1-10, P1-11, P2-1): PiP note reload/collapse fidelity, caption & resize live lookup, drawer avoidance, delete-last-paper purge, and full-quota immediate durability."""
+        p = self.page
+        self.upload(p, pdf('Alpha Family A Study', 6))
+        pid = p.evaluate('st.state.current.paperId')
+        p.evaluate("""async pid => {
+            const { newNote } = await import('/src/state/schema.js');
+            st.state.papers = st.state.papers.filter(x => x.id === pid);
+            st.state.settings.demoDismissed = true;
+            st.state.notes = [newNote({
+                id: 'fa-n1', paperId: pid, type: 'question', quote: 'Unique1 line 1',
+                text: 'Initial question note', anchor: { kind: 'pdf', page: 2, rects: [{ x: 0.1, y: 0.2, w: 0.3, h: 0.03 }] },
+            })];
+            st.save();
+            await st.flush();
+        }""", pid)
+
+        # P1-9: Open right #assistant drawer first, then pin note via Cmd+K Tab -> all 9 grid points must hit .pip-card, not #assistant
+        p.locator('#assistantRail').click()
+        expect(p.locator('#assistant')).to_be_visible()
+        p.keyboard.press('Control+k')
+        p.fill('#cmdInput', 'Initial question note')
+        p.keyboard.press('Tab')
+        note_pip = p.locator('.pip-card.pip-kind-note')
+        expect(note_pip).to_be_visible()
+        grid_hits = p.evaluate("""() => {
+            const card = document.querySelector('.pip-card.pip-kind-note');
+            const b = card.getBoundingClientRect();
+            const out = [];
+            for (const ry of [0.15, 0.5, 0.85]) {
+                for (const rx of [0.15, 0.5, 0.85]) {
+                    const hit = document.elementFromPoint(b.x + b.width * rx, b.y + b.height * ry);
+                    out.push(Boolean(hit && card.contains(hit)));
+                }
+            }
+            return out;
+        }""")
+        self.assertEqual(grid_hits, [True] * 9)
+
+        # P1-1: Immediate collapse + expand preserves unsaved note text, and immediate reload preserves last edit
+        editor = note_pip.locator('[data-pip-note-text]')
+        editor.fill('Immediate collapse check')
+        note_pip.locator('[data-pip-collapse]').click()
+        note_pip.locator('[data-pip-collapse]').click()
+        expect(note_pip.locator('[data-pip-note-text]')).to_have_value('Immediate collapse check')
+
+        note_pip.locator('[data-pip-note-text]').fill('Immediate reload durable note')
+        p.reload()
+        self.boot(p)
+        p.evaluate('st.flush()')
+        expect(p.locator('.pip-card.pip-kind-note [data-pip-note-text]')).to_have_value('Immediate reload durable note')
+        self.assertEqual(self.disk()['notes'][0]['text'], 'Immediate reload durable note')
+        p.locator('.pip-card.pip-kind-note [data-pip-close]').click()
+
+        # P1-2: Pin page 1, customize caption, re-pin page 1 -> custom caption kept; resize viewport -> first collapse & caption edit work
+        p.keyboard.press('g')
+        p.locator('[data-pin-page="1"]').click()
+        page_pip = p.locator('.pip-card.pip-kind-page')
+        expect(page_pip.locator('img.pip-crop-img')).to_be_visible()
+        page_pip.locator('[data-pip-caption]').fill('Custom Manual Fig Caption')
+        p.locator('[data-pin-page="1"]').click()
+        expect(page_pip.locator('[data-pip-caption]')).to_have_value('Custom Manual Fig Caption')
+        p.keyboard.press('g')
+
+        p.set_viewport_size({'width': 1024, 'height': 768})
+        p.wait_for_timeout(250)
+        page_pip.locator('[data-pip-collapse]').click()
+        self.assertEqual(round(page_pip.bounding_box()['height']), 40)
+        page_pip.locator('[data-pip-collapse]').click()
+        page_pip.locator('[data-pip-caption]').fill('Updated After Resize')
+        p.wait_for_timeout(320)
+        self.assertEqual(
+            p.evaluate('JSON.parse(localStorage.getItem("pr-v4-ui:pips"))[0].caption'),
+            'Updated After Resize',
+        )
+        p.set_viewport_size({'width': 1440, 'height': 900})
+
+        # P2-1 & P1-11: Under full localStorage quota, view toggle works via session memory and Quick Inspector saves at 0ms
+        p.evaluate("location.hash = '#/library'")
+        p.wait_for_selector('.kanban-board')
+        p.locator('[data-board-mode="list"]').click()
+        expect(p.locator('.kanban-lane')).to_have_count(0)
+        p.evaluate("""() => {
+            let n = 1024 * 1024, i = 0;
+            while (n > 0) {
+                try { localStorage.setItem('quota_fill_' + (i++), 'Q'.repeat(n)); }
+                catch { n >>= 1; }
+            }
+        }""")
+        p.locator('[data-board-mode="kanban"]').click()
+        expect(p.locator('.kanban-lane')).to_have_count(3)
+
+        p.locator('.kanban-card').first.click()
+        p.keyboard.press('Space')
+        expect(p.locator('#quickInspector')).to_be_visible()
+        p.locator('#quickInspector [data-qi-rev="summary"]').fill('ZeroDelayQuotaSummary')
+        p.wait_for_function("st.state.reviews[st.state.papers[0].id]?.human?.summary === 'ZeroDelayQuotaSummary'")
+        p.evaluate("""() => {
+            for (const k of Object.keys(localStorage)) {
+                if (k.startsWith('quota_fill_')) localStorage.removeItem(k);
+            }
+        }""")
+        p.keyboard.press('Escape')
+
+        # P1-10: Delete the last remaining paper -> pr-v4-ui:pips, crop caches, and .pip-card DOM are 100% cleared
+        p.locator(f'[data-menu="{pid}"]').click()
+        p.locator('.menu [data-delete]').click()
+        p.locator('#modal [data-ok]').click()
+        expect(p.locator('.kanban-card')).to_have_count(0)
+        residual = p.evaluate("""() => [
+            JSON.parse(localStorage.getItem('pr-v4-ui:pips') || '[]').length,
+            Object.keys(localStorage).filter(k => k.startsWith('pr-v4-ui:crop:')).length,
+            document.querySelectorAll('.pip-card').length,
+        ]""")
+        self.assertEqual(residual, [0, 0, 0])
+
+    def test_v4_9_family_b_async_pin_isolation_crop_abort_longfilm_and_selection(self):
+        """Family B (P1-3, P1-4, P1-12, P2-3): Cross-paper async pin guard, crop gesture abort on Esc/pointercancel/route, 34-page filmstrip page 31 thumb, and selection/prompt Escape."""
+        p = self.page
+        errors = []
+        p.on('pageerror', lambda e: errors.append(str(e)))
+        self.upload(p, pdf('Long Paper Alpha', 34), name='alpha-long.pdf')
+        expect(p.locator('#pageTotal')).to_have_text('34')
+        alpha_id = p.evaluate('st.state.current.paperId')
+        p.evaluate("location.hash = '#/library'")
+        p.wait_for_selector('.kanban-board')
+        self.upload(p, pdf('Short Paper Beta', 5), name='beta-short.pdf')
+        expect(p.locator('#pageTotal')).to_have_text('5')
+        beta_id = p.evaluate('st.state.current.paperId')
+
+        # P1-12: Open 34-page Alpha, expand filmstrip, jump to page 31 -> page 31 thumbnail renders beyond old 24-page limit
+        p.evaluate(f"location.hash = '#/read/' + encodeURIComponent('{alpha_id}')")
+        expect(p.locator('#pageTotal')).to_have_text('34')
+        p.locator('#filmstripToggle').click()
+        expect(p.locator('#filmstripTrack .filmstrip-card')).to_have_count(34)
+        p.locator('#filmstripTrack [data-film-page="31"]').click()
+        expect(p.locator('#pageInput')).to_have_value('31')
+        expect(p.locator('#filmstripTrack [data-film-page="31"] img.film-thumb')).to_be_visible()
+
+        # P1-3: Delay whole-page pin on Alpha, switch to Beta before render resolves -> stale Alpha image must NOT land under Beta
+        p.evaluate("""async () => {
+            const { PdfView } = await import('/src/ui/pdfview.js');
+            if (!window.__origRenderPageImg) window.__origRenderPageImg = PdfView.prototype.renderPageImage;
+            const orig = window.__origRenderPageImg;
+            window.__pinGateReady = false;
+            const gate = new Promise(r => { window.__releaseDelayedPin = r; });
+            PdfView.prototype.renderPageImage = async function (...args) {
+                const res = await orig.apply(this, args);
+                if (args[1] && args[1].maxWidth === 960 && !window.__pinGateUsed) {
+                    window.__pinGateUsed = true;
+                    window.__pinGateReady = true;
+                    await gate;
+                }
+                return res;
+            };
+        }""")
+        p.locator('#filmstripTrack [data-pin-page="3"]').click()
+        p.wait_for_function('window.__pinGateReady === true')
+        p.locator(f'[data-switch-paper="{beta_id}"]').click()
+        expect(p.locator('#pageTotal')).to_have_text('5')
+        p.evaluate('window.__releaseDelayedPin()')
+        p.wait_for_timeout(250)
+        self.assertEqual(p.locator('.pip-card').count(), 0)
+
+        # P1-4: Mid-crop Escape cancels without creating card; pointercancel + route change leaves 0 stray document listeners or errors
+        p1_box = p.locator('#doc .pdf-page[data-page="1"]').bounding_box()
+        p.locator('#pipCropBtn').click()
+        p.mouse.move(p1_box['x'] + 40, p1_box['y'] + 60)
+        p.mouse.down()
+        p.mouse.move(p1_box['x'] + 220, p1_box['y'] + 190, steps=5)
+        p.keyboard.press('Escape')
+        p.mouse.up()
+        p.wait_for_timeout(200)
+        self.assertEqual(p.locator('.pip-card').count(), 0)
+
+        p.locator('#pipCropBtn').click()
+        p.mouse.move(p1_box['x'] + 50, p1_box['y'] + 70)
+        p.mouse.down()
+        p.mouse.move(p1_box['x'] + 210, p1_box['y'] + 180, steps=4)
+        p.evaluate("document.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1, bubbles: true }))")
+        p.evaluate("location.hash = '#/knowledge'")
+        p.wait_for_selector('.v4-synthesis-workspace')
+        p.mouse.up()
+        p.wait_for_timeout(150)
+        self.assertEqual(errors, [])
+
+        # P2-3: Selection cleared via Selection API zeroes R.sel (pressing 'h' creates 0 highlights), and AI Prompt closes in 1 Esc
+        p.evaluate(f"location.hash = '#/read/' + encodeURIComponent('{beta_id}')")
+        line = p.locator('.pdf-page[data-page="1"] .textLayer span').filter(has_text='Unique1 line 2 in column 40.')
+        expect(line).to_be_visible()
+        b = line.bounding_box()
+        p.mouse.move(b['x'] + 2, b['y'] + b['height'] / 2)
+        p.mouse.down()
+        p.mouse.move(b['x'] + 150, b['y'] + b['height'] / 2, steps=8)
+        p.mouse.up()
+        expect(p.locator('#selToolbar')).to_be_visible()
+        p.locator('#selToolbar [data-act="ai-smart"]').click()
+        expect(p.locator('#popover')).to_be_visible()
+        p.wait_for_timeout(220)
+        expect(p.locator('#selToolbar')).to_be_hidden()
+        p.keyboard.press('Escape')
+        expect(p.locator('#popover')).to_be_hidden()
+        expect(p.locator('#selToolbar')).to_be_hidden()
+
+        before_notes = p.evaluate('st.state.notes.length')
+        p.mouse.move(b['x'] + 2, b['y'] + b['height'] / 2)
+        p.mouse.down()
+        p.mouse.move(b['x'] + 140, b['y'] + b['height'] / 2, steps=8)
+        p.mouse.up()
+        expect(p.locator('#selToolbar')).to_be_visible()
+        p.evaluate('window.getSelection().removeAllRanges()')
+        p.wait_for_timeout(180)
+        p.keyboard.press('h')
+        p.wait_for_timeout(200)
+        self.assertEqual(p.evaluate('st.state.notes.length'), before_notes)
+
+    def test_v4_10_family_c_split_shortcut_race_isolation_and_bad_pdf(self):
+        """Family C (P1-5, P1-6): Ctrl+Shift+S / Meta+Shift+S split layout sync, stale right-pane PdfView isolation, and broken PDF error card."""
+        p = self.page
+        errors = []
+        p.on('pageerror', lambda e: errors.append(str(e)))
+        self.upload(p, pdf('Primary Split Alpha', 6), name='split-alpha.pdf')
+        expect(p.locator('#pageTotal')).to_have_text('6')
+        alpha_id = p.evaluate('st.state.current.paperId')
+        p.evaluate("location.hash = '#/library'")
+        p.wait_for_selector('.kanban-board')
+        self.upload(p, pdf('Secondary Split Beta', 4), name='split-beta.pdf')
+        expect(p.locator('#pageTotal')).to_have_text('4')
+        beta_id = p.evaluate('st.state.current.paperId')
+        p.evaluate(f"location.hash = '#/read/' + encodeURIComponent('{alpha_id}')")
+        expect(p.locator('#pageTotal')).to_have_text('6')
+
+        # P1-5: Ctrl+Shift+S opens side-by-side split with .is-split class and 0 errors; Meta+Shift+S closes cleanly
+        p.keyboard.press('Control+Shift+s')
+        expect(p.locator('#splitDoc .pdf-page canvas').first).to_be_visible()
+        self.assertIn('is-split', p.locator('#readerStage').get_attribute('class') or '')
+        doc_box = p.locator('#doc').bounding_box()
+        split_box = p.locator('#splitDoc').bounding_box()
+        self.assertGreater(split_box['x'], doc_box['x'] + 300)
+        p.keyboard.press('Meta+Shift+s')
+        expect(p.locator('#splitPane')).to_be_hidden()
+        self.assertNotIn('is-split', p.locator('#readerStage').get_attribute('class') or '')
+        self.assertEqual(errors, [])
+
+        # P1-6a: Stale slow first split load cannot destroy a newer completed second split load
+        p.evaluate("""async () => {
+            const { PdfView } = await import('/src/ui/pdfview.js');
+            const orig = PdfView.prototype.load;
+            window.__splitWaiting = false;
+            const gate = new Promise(r => { window.__resumeStaleSplit = r; });
+            PdfView.prototype.load = async function (...args) {
+                if (this.container?.id === 'splitDoc' && !window.__splitWaiting) {
+                    window.__splitWaiting = true;
+                    await gate;
+                }
+                return orig.apply(this, args);
+            };
+        }""")
+        p.locator('#splitViewBtn').click()
+        p.wait_for_function('window.__splitWaiting === true')
+        p.locator('#splitPaperSelect').select_option(beta_id)
+        expect(p.locator('#splitDoc .pdf-page')).to_have_count(4)
+        p.evaluate('window.__resumeStaleSplit()')
+        p.wait_for_timeout(300)
+        expect(p.locator('#splitDoc .pdf-page')).to_have_count(4)
+        expect(p.locator('#splitPageTotal')).to_have_text('4')
+
+        # P1-6b: Corrupted PDF in static/IndexedDB renders graceful error card with retry & close buttons and 0 unhandled exceptions
+        p.evaluate("""async () => {
+            const { newPaper } = await import('/src/state/schema.js');
+            const db = await import('/src/state/db.js');
+            st.state.papers.push(newPaper({ id: 'corrupt-pdf', title: 'Corrupt Split Paper', hasPdf: true }));
+            await db.dbPut('corrupt-pdf', new Blob(['not-a-valid-pdf'], { type: 'application/pdf' }));
+        }""")
+        p.locator('#splitCloseBtn').click()
+        p.locator('#splitViewBtn').click()
+        p.locator('#splitPaperSelect').select_option('corrupt-pdf')
+        expect(p.locator('#splitDoc .split-error-card')).to_be_visible()
+        expect(p.locator('#splitDoc [data-split-retry]')).to_be_visible()
+        expect(p.locator('#splitPageTotal')).to_have_text('—')
+        p.locator('#splitCloseBtn').click()
+        expect(p.locator('#splitPane')).to_be_hidden()
+        self.assertEqual(errors, [])
+
+    def test_v4_11_family_d_mobile_390_split_and_knowledge_stream_zero_clip(self):
+        """Family D (P1-7, P1-8): 390x844 vertical split fits 844px height with close/swap controls inside x<=390, and knowledge stream facets do not overflow."""
+        p = self.page
+        self.upload(p, pdf('Mobile Split Paper', 5))
+        pid = p.evaluate('st.state.current.paperId')
+        p.set_viewport_size({'width': 390, 'height': 844})
+
+        # P1-8: #/knowledge stream mode has 0px horizontal overflow and last facet button fits inside 390px viewport
+        p.evaluate("location.hash = '#/knowledge'")
+        p.wait_for_selector('.v4-synthesis-workspace')
+        p.locator('[data-k-mode="stream"]').first.click()
+        expect(p.locator('#kStreamToolbar')).to_be_visible()
+        metrics = p.evaluate("""() => {
+            const view = document.getElementById('view');
+            const lastBtn = document.querySelector('#kFacets .facets button:last-child');
+            const r = lastBtn.getBoundingClientRect();
+            return {
+                viewOverflow: view.scrollWidth - view.clientWidth,
+                lastLeft: r.left,
+                lastRight: r.right,
+            };
+        }""")
+        self.assertLessEqual(metrics['viewOverflow'], 0)
+        self.assertGreaterEqual(metrics['lastLeft'], 0)
+        self.assertLessEqual(metrics['lastRight'], 390)
+        p.locator('#kFacets .facets button:last-child').click()
+
+        # P1-7: 390x844 split view constrains both panes within 844px height and places splitNext, splitSwapBtn, splitCloseBtn inside 0..390px
+        p.evaluate(f"location.hash = '#/read/' + encodeURIComponent('{pid}')")
+        p.wait_for_selector('#doc .pdf-page canvas')
+        p.keyboard.press('Control+Shift+s')
+        expect(p.locator('#splitDoc .pdf-page canvas').first).to_be_visible()
+        boxes = p.evaluate("""() => {
+            const ids = ['readerStage', 'doc', 'splitPane', 'splitDoc', 'splitNext', 'splitSwapBtn', 'splitCloseBtn'];
+            return Object.fromEntries(ids.map(id => [id, document.getElementById(id).getBoundingClientRect().toJSON()]));
+        }""")
+        self.assertLessEqual(boxes['doc']['bottom'], 430)
+        self.assertLessEqual(boxes['splitPane']['bottom'], 844.5)
+        self.assertLessEqual(boxes['splitDoc']['bottom'], 844.5)
+        for btn_id in ('splitNext', 'splitSwapBtn', 'splitCloseBtn'):
+            self.assertGreaterEqual(boxes[btn_id]['left'], 0, f'{btn_id} left < 0')
+            self.assertLessEqual(boxes[btn_id]['right'], 390, f'{btn_id} right > 390')
+        p.locator('#splitCloseBtn').click()
+        expect(p.locator('#splitPane')).to_be_hidden()
+
+    def test_v4_12_family_e_cmdk_unclear_events_same_route_matrix_and_bib_marks(self):
+        """Family E (P1-13, P2-2, P2-4): Cmd+K indexes unclear events & deep-jumps, highlights bibliography matches with <mark>, and switches stream -> matrix in-place."""
+        p = self.page
+        self.upload(p, pdf('UniqueBibTitle Holographic Force', 5))
+        pid = p.evaluate('st.state.current.paperId')
+        p.evaluate("""async pid => {
+            const { newEvent, newNote } = await import('/src/state/schema.js');
+            const paper = st.state.papers.find(x => x.id === pid);
+            paper.authors = 'DrUniqueAuthor';
+            paper.tags = ['UniqueTagRobotics'];
+            st.state.notes.push(newNote({
+                id: 'fe-n1', paperId: pid, type: 'comment', quote: 'ordinary quote', text: 'ordinary comment',
+                anchor: { kind: 'pdf', page: 2, rects: [{ x: 0.1, y: 0.2, w: 0.3, h: 0.03 }] },
+            }));
+            st.state.events.push(newEvent({
+                id: 'fe-ev1', paperId: pid, action: 'explain', feedback: 'unclear',
+                question: 'WhyUnclearRiccatiDiverges', quote: 'Unique4 line 2', response: 'Explanation',
+                anchor: { kind: 'pdf', page: 4, rects: [{ x: 0.1, y: 0.25, w: 0.4, h: 0.03 }] },
+            }));
+            st.save();
+            await st.flush();
+        }""", pid)
+
+        # P2-2: In #/knowledge stream mode, running Cmd+K 'matrix' switches immediately to matrix mode on the same route
+        p.evaluate("location.hash = '#/knowledge'")
+        p.wait_for_selector('.v4-synthesis-workspace')
+        p.locator('[data-k-mode="stream"]').first.click()
+        expect(p.locator('[data-k-mode="matrix"]').first).to_have_attribute('aria-pressed', 'false')
+        p.keyboard.press('Control+k')
+        p.fill('#cmdInput', 'matrix')
+        p.keyboard.press('Enter')
+        expect(p.locator('[data-k-mode="matrix"]').first).to_have_attribute('aria-pressed', 'true')
+        self.assertGreaterEqual(p.locator('[data-matrix-paper]').count(), 1)
+
+        # P2-4: Searching bibliography-only terms (title, author, tag) renders <mark class="cmd-mark"> in right preview pane
+        for bib_query in ('UniqueBibTitle', 'DrUniqueAuthor', 'UniqueTagRobotics'):
+            p.keyboard.press('Control+k')
+            p.fill('#cmdInput', bib_query)
+            expect(p.locator('#cmdPreview mark.cmd-mark').first).to_contain_text(bib_query)
+            p.keyboard.press('Escape')
+
+        # P1-13: Searching unclear event question hits in Cmd+K and Enter deep-jumps straight to page 4
+        p.keyboard.press('Control+k')
+        p.fill('#cmdInput', 'WhyUnclearRiccatiDiverges')
+        expect(p.locator('.cmd-item.is-active')).to_contain_text('WhyUnclearRiccatiDiverges')
+        expect(p.locator('#cmdPreview mark.cmd-mark').first).to_contain_text('WhyUnclearRiccatiDiverges')
+        p.keyboard.press('Enter')
+        expect(p.locator('#pageInput')).to_have_value('4')
+
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

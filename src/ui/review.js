@@ -23,10 +23,13 @@ import {
   getReviewDraftConflicts,
   formatReviewDraftConflicts,
   dismissReviewDraftConflicts,
+  createImmediateSingleFlightCommitter,
+  registerReviewEditorFlusher,
 } from './review-draft.js';
 
 const NOTION_URL = 'https://app.notion.com/p/3f709d6e364e812a9181c4dcd9fb4da0';
 let autosave = null;
+let autosaveDispose = null;
 let events = null;
 let streamCtrl = null;
 
@@ -36,6 +39,8 @@ export function destroy() {
   events?.dispose();
   events = null;
   flushDraft();
+  autosaveDispose?.();
+  autosaveDispose = null;
   autosave = null;
 }
 
@@ -110,7 +115,7 @@ export function show(container, { id }) {
   const hint = $('#autosaveHint');
   let sequence = 0;
   let latestUnprotectedToken = 0;
-  autosave = debounce(() => {
+  const commitNow = () => {
     const before = {};
     const savedFields = {};
     const current = reviewFor(id);
@@ -128,7 +133,7 @@ export function show(container, { id }) {
         Promise.resolve(store._idbWritePromise).then(() => clearUnprotectedReviewDraft(id, snap));
       }
       if (hint?.isConnected) hint.textContent = store.lastSaveError ? '保存未确认，请先复制草稿' : '没有新改动';
-      return;
+      return null;
     }
     const at = current.draftAt = new Date().toISOString();
     const revision = ++sequence;
@@ -138,13 +143,19 @@ export function show(container, { id }) {
       if (revision === sequence && hint?.isConnected) hint.textContent = '保存失败，请先复制草稿。JSON 不含未保存的编辑';
     };
     const res = store.save({ paperId: id, before });
-    if (!res.ok) failed();
-    else res.durable.then(() => {
+    if (!res.ok) { failed(); return null; }
+    return res.durable.then(() => {
       Object.assign(committed, savedFields);
       acknowledgeReviewDraft(id, savedFields, tokenSnap);
       if (revision === sequence && hint?.isConnected) hint.textContent = '草稿已存本机 ' + fmtDateTime(at);
     }, failed);
-  }, 700);
+  };
+  const debouncedSave = debounce(() => { commitNow(); }, 700);
+  const immediateSave = createImmediateSingleFlightCommitter(commitNow);
+  const flushSyncAll = () => { debouncedSave.cancel(); immediateSave.flushSync(); };
+  autosave = { flush: flushSyncAll };
+  const unregisterGlobal = registerReviewEditorFlusher(flushSyncAll);
+  autosaveDispose = () => { debouncedSave.cancel(); unregisterGlobal(); immediateSave.dispose(); };
   mountEvents.on(window, 'pagehide', flushDraft);
   mountEvents.on(window, 'beforeunload', e => {
     flushDraft();
@@ -165,12 +176,14 @@ export function show(container, { id }) {
       if (!draftRes.saved) {
         latestUnprotectedToken = Math.max(latestUnprotectedToken, draftRes.unprotectedToken || 0);
         hint.textContent = QUOTA_WARNING;
+        debouncedSave.cancel();
+        immediateSave.triggerImmediate();
       } else {
         hint.textContent = '正在保存…';
+        debouncedSave();
       }
       const conflictEl = $('#reviewDraftConflict', container);
       if (conflictEl && !getReviewDraftConflicts(id)) conflictEl.remove();
-      autosave();
     };
   }
 

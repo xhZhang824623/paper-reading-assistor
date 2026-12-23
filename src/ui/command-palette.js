@@ -18,11 +18,20 @@ import {
   pinNoteCard,
   pinWholePage,
   pinReviewCard,
+  getPipCards,
 } from './pip-cards.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc ||= new URL('../../vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
 
 const pageThumbCache = new Map(); // key `${paperId}:${page}` -> dataUrl
+
+export function purgeCommandCacheForPaper(paperId) {
+  if (!paperId) return;
+  const prefix = `${paperId}:`;
+  for (const key of [...pageThumbCache.keys()]) {
+    if (key.startsWith(prefix)) pageThumbCache.delete(key);
+  }
+}
 let isOpen = false;
 let query = '';
 let results = [];
@@ -263,6 +272,12 @@ function renderHighlightedText(text) {
   return segs.map(s => s.match ? html`<mark class="cmd-mark">${s.text}</mark>` : html`${s.text}`);
 }
 
+function renderHighlightedField(text, maxLen = 260) {
+  const segs = highlightTokens(text, query, maxLen);
+  if (!segs.length) return '';
+  return segs.map(s => s.match ? html`<mark class="cmd-mark">${s.text}</mark>` : html`${s.text}`);
+}
+
 async function ensureCachedPageThumb(paperId, pageNum) {
   const key = `${paperId}:${pageNum}`;
   if (pageThumbCache.has(key)) return pageThumbCache.get(key);
@@ -312,16 +327,17 @@ function renderPreviewPane() {
 
   if (item.group === 'actions' && item.actionId !== 'open-split-pair') {
     const s = store.state;
+    const unclearCount = (s.events || []).filter(e => e.feedback === 'unclear').length;
     render(pane, html`<div class="cmd-preview-card">
       <div class="cmd-preview-eyebrow">
         <span>QUICK COMMAND · 全局快捷指令</span>
         ${item.shortcut ? html`<kbd>${item.shortcut}</kbd>` : ''}
       </div>
-      <h3 class="cmd-preview-title">${item.title}</h3>
-      <p class="cmd-preview-desc">${item.subtitle}</p>
+      <h3 class="cmd-preview-title">${renderHighlightedField(item.title, 200)}</h3>
+      <p class="cmd-preview-desc">${renderHighlightedField(item.subtitle, 240)}</p>
       <div class="cmd-preview-stats">
         <div><span>馆藏论文</span><strong>${s.papers.length} 篇</strong></div>
-        <div><span>批注与疑问</span><strong>${s.notes.length} 条</strong></div>
+        <div><span>批注与疑问</span><strong>${s.notes.length + unclearCount} 条</strong></div>
         <div><span>术语与概念</span><strong>${s.knowledge.length} 条</strong></div>
       </div>
       <div class="cmd-preview-actions">
@@ -338,17 +354,19 @@ function renderPreviewPane() {
   const yearText = p?.year && !String(venueText).includes(String(p.year)) ? p.year : '';
   const rev = p ? store.state.reviews?.[p.id]?.human : null;
   const anchorRect = item.anchor?.rects?.[0] || null;
+  const showCategoryTag = Boolean(p?.category && p.category !== '未分类' && p.category !== venueText);
 
   render(pane, html`<div class="cmd-preview-card" data-preview-id="${item.id}">
     <div class="cmd-preview-eyebrow">
       <span>INSTANT PREVIEW · 免打开页面即刻核对原文</span>
-      <span class="tabular">${[venueText, yearText, pageLabel].filter(Boolean).join(' · ')}</span>
+      <span class="tabular">${renderHighlightedField([venueText, yearText, pageLabel].filter(Boolean).join(' · '), 120)}</span>
     </div>
-    <h3 class="cmd-preview-title">${p ? p.title : item.title}</h3>
+    <h3 class="cmd-preview-title">${renderHighlightedField(p ? p.title : item.title, 260)}</h3>
     ${p ? html`<div class="cmd-preview-meta">
       <span class="badge">${PAPER_STATUS[p.status] || p.status}</span>
-      ${p.authors ? html`<span class="muted truncate">${p.authors}</span>` : ''}
-      ${(p.tags || []).slice(0, 3).map(t => html`<span class="tag">${t}</span>`)}
+      ${p.authors ? html`<span class="muted truncate">${renderHighlightedField(p.authors, 160)}</span>` : ''}
+      ${showCategoryTag ? html`<span class="tag">${renderHighlightedField(p.category, 64)}</span>` : ''}
+      ${(p.tags || []).slice(0, 4).map(t => html`<span class="tag">${renderHighlightedField(t, 64)}</span>`)}
     </div>` : ''}
 
     <div class="cmd-preview-quote-box">
@@ -406,6 +424,7 @@ function pinSelectedItem(item) {
     toast('当前选中项是全局动作，按 Enter 执行');
     return;
   }
+  const paperSnap = { id: p.id, title: p.title };
   closeCommandPalette();
   if (item.note) {
     pinNoteCard({ paper: p, note: item.note });
@@ -414,10 +433,17 @@ function pinSelectedItem(item) {
   } else if (p.hasPdf && !p.demo) {
     const page = item.page || p.readerPos?.page || 1;
     const cached = pageThumbCache.get(`${p.id}:${page}`) || '';
-    pinWholePage({ paper: p, page, imageDataUrl: cached });
-    if (!cached) {
-      ensureCachedPageThumb(p.id, page).then(url => {
-        if (url) pinWholePage({ paper: p, page, imageDataUrl: url });
+    const sectionLabel = item.event ? (item.event.question || item.event.quote || '待解疑问') : '';
+    const rect = item.anchor?.rects?.[0] || { x: 0, y: 0, w: 1, h: 1 };
+    const created = pinWholePage({ paper: p, page, imageDataUrl: cached, sectionLabel, rect });
+    if (!cached && created) {
+      ensureCachedPageThumb(paperSnap.id, page).then(url => {
+        if (!url) return;
+        const livePaper = paperById(paperSnap.id);
+        if (!livePaper) return;
+        if (getPipCards().some(c => c.id === created.id && c.paperId === paperSnap.id)) {
+          pinWholePage({ paper: livePaper, page, imageDataUrl: url, sectionLabel, rect });
+        }
       });
     }
   } else {
@@ -490,17 +516,27 @@ function executeItem(item) {
       }
       case 'view-kanban':
         writeV4Prefs({ boardMode: 'kanban' });
-        if (location.hash === '#/library') window.dispatchEvent(new CustomEvent('v4:board-mode', { detail: 'kanban' }));
-        else location.hash = '#/library';
+        if (location.hash.startsWith('#/library') || location.hash === '#/home' || !location.hash) {
+          window.dispatchEvent(new CustomEvent('v4:board-mode', { detail: 'kanban' }));
+        } else {
+          location.hash = '#/library';
+        }
         return;
       case 'view-list':
         writeV4Prefs({ boardMode: 'list' });
-        if (location.hash === '#/library') window.dispatchEvent(new CustomEvent('v4:board-mode', { detail: 'list' }));
-        else location.hash = '#/library';
+        if (location.hash.startsWith('#/library') || location.hash === '#/home' || !location.hash) {
+          window.dispatchEvent(new CustomEvent('v4:board-mode', { detail: 'list' }));
+        } else {
+          location.hash = '#/library';
+        }
         return;
       case 'view-matrix':
         writeV4Prefs({ knowledgeMode: 'matrix' });
-        location.hash = '#/knowledge';
+        if (location.hash.startsWith('#/knowledge')) {
+          window.dispatchEvent(new CustomEvent('v4:knowledge-mode', { detail: 'matrix' }));
+        } else {
+          location.hash = '#/knowledge';
+        }
         return;
       case 'toggle-theme':
         $('#themeBtn')?.click();

@@ -163,6 +163,22 @@ export function pageControls() {
   return html``;
 }
 
+export function scrollFilmstripToPage(pageNum) {
+  const track = $('#filmstripTrack');
+  const tray = $('#filmstripTray');
+  if (!track || !tray || tray.hidden || !track.clientWidth) return;
+  const card = track.querySelector(`[data-film-page="${pageNum}"]`);
+  if (!card) return;
+  const cardLeft = card.offsetLeft;
+  const cardRight = cardLeft + card.offsetWidth;
+  const viewLeft = track.scrollLeft;
+  const viewRight = viewLeft + track.clientWidth;
+  const pad = 48;
+  if (cardLeft < viewLeft + pad || cardRight > viewRight - pad) {
+    track.scrollLeft = Math.max(0, Math.round(cardLeft - (track.clientWidth - card.offsetWidth) / 2));
+  }
+}
+
 export function updatePager(pdf) {
   if (!pdf) return;
   const input = $('#pageInput');
@@ -177,6 +193,7 @@ export function updatePager(pdf) {
     if (isCur) card.setAttribute('aria-current', 'page');
     else card.removeAttribute('aria-current');
   });
+  scrollFilmstripToPage(pdf.current);
 }
 
 export function updateZoomLabel(pdf) {
@@ -188,7 +205,7 @@ export function updateZoomLabel(pdf) {
   }
 }
 
-export function renderFilmstripCards({ pdf, notes = [], pinnedPages = new Set(), sectionByPage = new Map(), thumbCache = new Map() }) {
+export function renderFilmstripCards({ pdf, notes = [], unclearEvents = [], pinnedPages = new Set(), sectionByPage = new Map(), thumbCache = new Map() }) {
   const track = $('#filmstripTrack');
   if (!track || !pdf) return;
   const notePages = new Set();
@@ -201,6 +218,10 @@ export function renderFilmstripCards({ pdf, notes = [], pinnedPages = new Set(),
       if (n.type === 'question' && !n.resolved) questionPages.add(p);
       else notePages.add(p);
     }
+  }
+  for (const ev of unclearEvents) {
+    const p = ev?.anchor?.page;
+    if (p) questionPages.add(p);
   }
 
   const items = [];

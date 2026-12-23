@@ -4,14 +4,20 @@ import {
   V4_PREFS_KEY,
   V4_PIPS_KEY,
   V4_CROP_PREFIX,
+  V4_NOTE_DRAFT_PREFIX,
   MAX_PIP_CARDS,
   readV4Prefs,
   writeV4Prefs,
   clearAllV4UiState,
   normalizeCropRect,
   clampAndSnapPipRect,
+  defaultSpawnPipRect,
   upsertPipCard,
   readPipCards,
+  removePipStateForPaper,
+  writePipNoteDraftRecord,
+  readAllPipNoteDraftRecords,
+  removePipNoteDraftRecord,
   stageOfStatus,
   statusForStageDrop,
   groupPapersByStage,
@@ -191,4 +197,100 @@ test('searchCommandIndex & buildSynthesisMatrix index papers, notes, questions, 
   const p2Row = matrix.find(r => r.paper.id === 'p2');
   assert.equal(p2Row.hasExplicitReview, true);
   assert.deepEqual(p2Row.pages, [4]);
+});
+
+test('Family A & E regressions: quota session pref priority, custom caption preservation, drawer avoidance, paper purge & unclear event indexing', () => {
+  // P2-1: Session memory overrides stale persisted localStorage preference when quota is exhausted
+  let enforceTightQuota = false;
+  const baseStorage = createMockStorage();
+  const storage = {
+    get length() { return baseStorage.length; },
+    key(i) { return baseStorage.key(i); },
+    getItem(k) { return baseStorage.getItem(k); },
+    setItem(k, v) {
+      if (enforceTightQuota) {
+        const err = new Error('QuotaExceededError');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      baseStorage.setItem(k, v);
+    },
+    removeItem(k) { baseStorage.removeItem(k); },
+  };
+  writeV4Prefs({ boardMode: 'list', knowledgeMode: 'stream' }, { storage });
+  assert.equal(readV4Prefs({ storage }).boardMode, 'list');
+  enforceTightQuota = true;
+  // Next write fails storage.setItem due to quota, but session read must reflect newer choice
+  writeV4Prefs({ boardMode: 'kanban', knowledgeMode: 'matrix' }, { storage });
+  assert.equal(JSON.parse(storage.getItem(V4_PREFS_KEY)).boardMode, 'list');
+  assert.equal(readV4Prefs({ storage }).boardMode, 'kanban');
+  assert.equal(readV4Prefs({ storage }).knowledgeMode, 'matrix');
+
+  // P1-2: Re-pinning same page preserves userEditedCaption over auto sectionLabel
+  const cleanStore = createMockStorage();
+  let res = upsertPipCard([], {
+    kind: 'page',
+    paperId: 'alpha',
+    title: '整页对照 · Alpha chapter · P.01',
+    page: 1,
+    caption: 'Alpha chapter',
+    autoCaption: 'Alpha chapter',
+  }, { width: 1440, height: 900 }, { storage: cleanStore });
+  res.cards[0].caption = 'saved user caption';
+  res.cards[0].userEditedCaption = true;
+  res = upsertPipCard(res.cards, {
+    kind: 'page',
+    paperId: 'alpha',
+    title: '整页对照 · Alpha chapter · P.01',
+    page: 1,
+    caption: 'Alpha chapter',
+    autoCaption: 'Alpha chapter',
+  }, { width: 1440, height: 900 }, { storage: cleanStore });
+  assert.equal(res.cards.length, 1);
+  assert.equal(res.active.caption, 'saved user caption');
+  assert.equal(res.active.userEditedCaption, true);
+
+  // P1-9: Spawning or re-focusing PiP card avoids visible right (#assistant) and left (#outlinePanel) drawers
+  const spawned = defaultSpawnPipRect([], { width: 1440, height: 900 }, 'note', {
+    leftInset: 64,
+    rightInset: 450,
+    topInset: 76,
+  });
+  assert.ok(spawned.x >= 64);
+  assert.ok(spawned.x + spawned.w <= 1440 - 450, `Expected card right ${spawned.x + spawned.w} <= 990`);
+
+  // P1-1 & P1-10: Note draft staging & complete paper purge (even when last paper is deleted)
+  writePipNoteDraftRecord('n1', { v: 1, paperId: 'alpha', noteId: 'n1', text: 'draft note', base: '' }, { storage: cleanStore });
+  assert.equal(readAllPipNoteDraftRecords({ storage: cleanStore }).length, 1);
+  upsertPipCard(res.cards, {
+    kind: 'crop',
+    paperId: 'alpha',
+    page: 2,
+    imageDataUrl: 'data:image/jpeg;base64,BBBB',
+  }, { width: 1440, height: 900 }, { storage: cleanStore });
+  writeV4Prefs({ splitPaperId: 'alpha', splitPage: 2 }, { storage: cleanStore });
+
+  const survivors = removePipStateForPaper('alpha', { storage: cleanStore });
+  assert.equal(survivors.length, 0);
+  assert.deepEqual(readPipCards({ storage: cleanStore }), []);
+  assert.ok(![...cleanStore._map.keys()].some(k => k.startsWith(V4_CROP_PREFIX)));
+  assert.ok(![...cleanStore._map.keys()].some(k => k.startsWith(V4_NOTE_DRAFT_PREFIX)));
+  assert.equal(readV4Prefs({ storage: cleanStore }).splitPaperId, null);
+  removePipNoteDraftRecord('n1', { storage: cleanStore });
+
+  // P1-13: searchCommandIndex indexes events with feedback === 'unclear'
+  const indexed = searchCommandIndex({
+    papers: [{ id: 'alpha', title: 'Alpha Paper', authors: 'Smith', year: '2025', status: 'reading', hasPdf: true }],
+    notes: [],
+    reviews: {},
+    knowledge: [],
+    events: [
+      { id: 'ev-unclear', paperId: 'alpha', feedback: 'unclear', question: 'UniqueUnclearDerivation', quote: 'Eq. 7 Jacobian', response: 'Answer', anchor: { kind: 'pdf', page: 3 } },
+      { id: 'ev-ok', paperId: 'alpha', feedback: 'understood', question: 'ResolvedEvent', quote: '', response: 'Ok' },
+    ],
+  }, 'UniqueUnclearDerivation');
+  assert.equal(indexed.counts.hits, 1);
+  assert.equal(indexed.items[0].id, 'event:ev-unclear');
+  assert.equal(indexed.items[0].href, '#/read/alpha/event/ev-unclear');
+  assert.equal(indexed.items[0].page, 3);
 });

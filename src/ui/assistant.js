@@ -30,6 +30,8 @@ import {
   getReviewDraftConflicts,
   formatReviewDraftConflicts,
   dismissReviewDraftConflicts,
+  createImmediateSingleFlightCommitter,
+  registerReviewEditorFlusher,
 } from './review-draft.js';
 
 const AI_ACTIONS = ['translate', 'explain', 'summarize', 'ask'];
@@ -45,11 +47,17 @@ export function mountAssistant(root, ctx) {
     destroyed: false,
   };
   let reviewAutosave = null;
+  let reviewAutosaveDispose = null;
   const lifeEvents = listeners();
   // Flush pending edits without releasing the debounced function while inputs remain mounted (fixes S1 & G1).
   const flushPendingReview = () => { reviewAutosave?.flush?.(); };
   // Flush AND release the debounced function only when unmounting or replacing the review inputs.
-  const destroyReviewAutosave = () => { reviewAutosave?.flush?.(); reviewAutosave = null; };
+  const destroyReviewAutosave = () => {
+    reviewAutosave?.flush?.();
+    reviewAutosaveDispose?.();
+    reviewAutosaveDispose = null;
+    reviewAutosave = null;
+  };
   lifeEvents.on(window, 'pagehide', flushPendingReview);
   lifeEvents.on(window, 'beforeunload', e => {
     flushPendingReview();
@@ -196,7 +204,7 @@ export function mountAssistant(root, ctx) {
     let seq = 0;
     let latestUnprotectedToken = 0;
 
-    reviewAutosave = debounce(() => {
+    const commitNow = () => {
       const before = {};
       const savedFields = {};
       const cur = reviewFor(p.id);
@@ -211,9 +219,9 @@ export function mountAssistant(root, ctx) {
       if (!Object.keys(before).length) {
         if (latestUnprotectedToken > 0) {
           const snap = latestUnprotectedToken;
-          Promise.resolve(store._idbWritePromise).then(() => clearUnprotectedReviewDraft(p.id, snap));
+          return Promise.resolve(store._idbWritePromise).then(() => clearUnprotectedReviewDraft(p.id, snap));
         }
-        return;
+        return null;
       }
       const at = cur.draftAt = new Date().toISOString();
       const rev = ++seq;
@@ -223,16 +231,23 @@ export function mountAssistant(root, ctx) {
       counts();
       if (!res.ok) {
         if (rev === seq && hint?.isConnected) hint.textContent = '保存未确认，请先复制内容';
-      } else {
-        res.durable.then(() => {
-          Object.assign(committed, savedFields);
-          acknowledgeReviewDraft(p.id, savedFields, tokenSnap);
-          if (rev === seq && hint?.isConnected) hint.textContent = '草稿已存本机 · ' + fmtDateTime(at);
-        }, () => {
-          if (rev === seq && hint?.isConnected) hint.textContent = '保存失败，请检查存储状态';
-        });
+        return null;
       }
-    }, 650);
+      return res.durable.then(() => {
+        Object.assign(committed, savedFields);
+        acknowledgeReviewDraft(p.id, savedFields, tokenSnap);
+        if (rev === seq && hint?.isConnected) hint.textContent = '草稿已存本机 · ' + fmtDateTime(at);
+      }, () => {
+        if (rev === seq && hint?.isConnected) hint.textContent = '保存失败，请检查存储状态';
+      });
+    };
+
+    const debouncedSave = debounce(() => { commitNow(); }, 650);
+    const immediateSave = createImmediateSingleFlightCommitter(commitNow);
+    const flushSyncAll = () => { debouncedSave.cancel(); immediateSave.flushSync(); };
+    reviewAutosave = { flush: flushSyncAll };
+    const unregisterGlobal = registerReviewEditorFlusher(flushSyncAll);
+    reviewAutosaveDispose = () => { debouncedSave.cancel(); unregisterGlobal(); immediateSave.dispose(); };
 
     for (const [key, node] of Object.entries(inputs)) {
       node.oninput = () => {
@@ -243,12 +258,14 @@ export function mountAssistant(root, ctx) {
         if (!draftRes.saved) {
           latestUnprotectedToken = Math.max(latestUnprotectedToken, draftRes.unprotectedToken || 0);
           if (hint) hint.textContent = QUOTA_WARNING;
-        } else if (hint) {
-          hint.textContent = '正在自动保存…';
+          debouncedSave.cancel();
+          immediateSave.triggerImmediate();
+        } else {
+          if (hint) hint.textContent = '正在自动保存…';
+          debouncedSave();
         }
         const conflictEl = $('#drawerDraftConflict', body);
         if (conflictEl && !getReviewDraftConflicts(p.id)) conflictEl.remove();
-        reviewAutosave?.();
       };
     }
   }

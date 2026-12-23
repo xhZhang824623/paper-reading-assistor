@@ -29,6 +29,8 @@ import {
   markReviewDraftInFlight,
   acknowledgeReviewDraft,
   clearUnprotectedReviewDraft,
+  createImmediateSingleFlightCommitter,
+  registerReviewEditorFlusher,
 } from './review-draft.js';
 
 const segments = {
@@ -44,6 +46,7 @@ const filters = { segment: 'all', termKind: '', termStatus: '', category: '', st
 let events = null;
 let verifyPaperId = '';
 let verifyFlush = null;
+let verifyDispose = null;
 
 const EMPTY_HINT = {
   all: '跨文献的批注、待解疑问、高亮摘录、论文复盘与概念词条都会自动汇聚到这里。在 PDF 阅读器中划词即可开始沉淀。',
@@ -65,15 +68,21 @@ export function statusBadge(k, due = false) {
   return due ? html`<span class="badge badge-warn">到期复习</span>` : html`<span class="badge ${k.status === 'known' ? 'badge-ok' : ''}">${STATUS_LABELS[k.status] || k.status}</span>`;
 }
 
-function flushVerifyDrawer() {
+function flushVerifyDrawer(dispose = false) {
   if (verifyFlush) {
     try { verifyFlush(); } catch {}
+  }
+  if (dispose) {
     verifyFlush = null;
+    if (verifyDispose) {
+      try { verifyDispose(); } catch {}
+      verifyDispose = null;
+    }
   }
 }
 
 export function destroy() {
-  flushVerifyDrawer();
+  flushVerifyDrawer(true);
   verifyPaperId = '';
   events?.dispose();
   events = null;
@@ -243,7 +252,7 @@ export function show(container) {
     const host = $('#matrixVerifyDrawer', container);
     const p = paperById(paperId);
     if (!host || !p) return;
-    flushVerifyDrawer();
+    flushVerifyDrawer(true);
     verifyPaperId = paperId;
     host.hidden = false;
     $$('.matrix-row', container).forEach(el => el.classList.toggle('is-selected', el.dataset.matrixPaper === paperId));
@@ -311,7 +320,7 @@ export function show(container) {
     </div>`);
 
     $('[data-verify-close]', host).onclick = () => {
-      flushVerifyDrawer();
+      flushVerifyDrawer(true);
       verifyPaperId = '';
       host.hidden = true;
       host.innerHTML = '';
@@ -341,7 +350,7 @@ export function show(container) {
     let seq = 0;
     let latestUnprotectedToken = 0;
 
-    const autosave = debounce(() => {
+    const commitNow = () => {
       const before = {};
       const savedFields = {};
       const cur = reviewFor(p.id);
@@ -356,9 +365,9 @@ export function show(container) {
       if (!Object.keys(before).length) {
         if (latestUnprotectedToken > 0) {
           const snap = latestUnprotectedToken;
-          Promise.resolve(store._idbWritePromise).then(() => clearUnprotectedReviewDraft(p.id, snap));
+          return Promise.resolve(store._idbWritePromise).then(() => clearUnprotectedReviewDraft(p.id, snap));
         }
-        return;
+        return null;
       }
       const at = cur.draftAt = new Date().toISOString();
       const mySeq = ++seq;
@@ -366,16 +375,29 @@ export function show(container) {
       markReviewDraftInFlight(p.id, savedFields);
       const res = store.save({ paperId: p.id, before });
       draw(true, true);
-      if (res.ok) {
-        res.durable.then(() => {
+      if (res.ok && res.durable) {
+        return res.durable.then(() => {
           Object.assign(committed, savedFields);
           acknowledgeReviewDraft(p.id, savedFields, tokenSnap);
           if (mySeq === seq && hint?.isConnected) hint.textContent = '已同步 · ' + fmtDateTime(at);
         }).catch(() => {});
       }
-    }, 550);
+      return null;
+    };
 
-    verifyFlush = () => autosave.flush?.();
+    const autosave = debounce(() => { commitNow(); }, 550);
+    const immediateSave = createImmediateSingleFlightCommitter(commitNow);
+
+    verifyFlush = () => {
+      autosave.cancel();
+      immediateSave.flushSync();
+    };
+    const unregisterGlobal = registerReviewEditorFlusher(verifyFlush);
+    verifyDispose = () => {
+      autosave.cancel();
+      unregisterGlobal();
+      immediateSave.dispose();
+    };
 
     for (const [key, node] of Object.entries(inputs)) {
       node.oninput = () => {
@@ -386,10 +408,12 @@ export function show(container) {
         if (!draftRes.saved) {
           latestUnprotectedToken = Math.max(latestUnprotectedToken, draftRes.unprotectedToken || 0);
           if (hint) hint.textContent = QUOTA_WARNING;
-        } else if (hint) {
-          hint.textContent = '同步中…';
+          autosave.cancel();
+          immediateSave.triggerImmediate();
+        } else {
+          if (hint) hint.textContent = '同步中…';
+          autosave();
         }
-        autosave();
       };
     }
   }
@@ -526,6 +550,10 @@ export function show(container) {
   events.on($('#kSearch', container), 'input', e => {
     filters.q = e.target.value;
     draw(true, true);
+  });
+  events.on(window, 'pagehide', () => flushVerifyDrawer(false));
+  events.on(window, 'v4:knowledge-mode', () => {
+    if (events === mountEvents) draw(false, true);
   });
   events.on(container, 'change', e => {
     if (e.target.id === 'kKindSelect') { filters.termKind = e.target.value; draw(true); }

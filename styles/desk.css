@@ -727,7 +727,7 @@
   .hero-open-btn { flex: 1; }
   .queue-author { display: none; }
   .desk-onboard { flex-direction: column; align-items: flex-start; }
-  .facets { width: 100%; overflow-x: auto; flex-wrap: nowrap; }
+  .facets { display: flex; width: 100%; max-width: 100%; min-width: 0; flex-wrap: wrap; gap: 3px; }
   .facets button { padding: 0 7px; font-size: 12px; gap: 3px; }
   .library-filters { width: 100%; }
   .library-filters select { flex: 1; min-width: 92px; max-width: none; }

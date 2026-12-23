@@ -24,6 +24,8 @@ import {
   markReviewDraftInFlight,
   acknowledgeReviewDraft,
   clearUnprotectedReviewDraft,
+  createImmediateSingleFlightCommitter,
+  registerReviewEditorFlusher,
 } from './review-draft.js';
 
 const defaults = { q: '', category: '', status: '', sort: 'recent', group: 'all' };
@@ -32,6 +34,7 @@ let scrollTop = 0, focusId = '', inspectorId = '', current, closeMenu, events, u
 let returnOrder = [], displayed = [];
 let draggedPaperId = '';
 let inspectorFlush = null;
+let inspectorDispose = null;
 
 try {
   const saved = JSON.parse(sessionStorage.getItem('paper.library'));
@@ -58,10 +61,16 @@ function boardMode() {
   return readV4Prefs().boardMode;
 }
 
-function flushInspectorDraft() {
+function flushInspectorDraft(dispose = false) {
   if (inspectorFlush) {
     try { inspectorFlush(); } catch {}
+  }
+  if (dispose) {
     inspectorFlush = null;
+    if (inspectorDispose) {
+      try { inspectorDispose(); } catch {}
+      inspectorDispose = null;
+    }
   }
 }
 
@@ -147,7 +156,7 @@ function toggleQuickInspector(paperId) {
 }
 
 function closeQuickInspector() {
-  flushInspectorDraft();
+  flushInspectorDraft(true);
   inspectorId = '';
   const sheet = $('#quickInspector', current);
   if (sheet) {
@@ -160,7 +169,7 @@ function renderQuickInspector(paperId) {
   const sheet = $('#quickInspector', current);
   const p = paperById(paperId);
   if (!sheet || !p) return;
-  flushInspectorDraft();
+  flushInspectorDraft(true);
   inspectorId = paperId;
   focusId = paperId;
   selectCard(paperId, false);
@@ -293,7 +302,7 @@ function renderQuickInspector(paperId) {
   let seq = 0;
   let latestUnprotectedToken = 0;
 
-  const autosave = debounce(() => {
+  const commitNow = () => {
     const before = {};
     const savedFields = {};
     const cur = reviewFor(p.id);
@@ -308,25 +317,38 @@ function renderQuickInspector(paperId) {
     if (!Object.keys(before).length) {
       if (latestUnprotectedToken > 0) {
         const snap = latestUnprotectedToken;
-        Promise.resolve(store._idbWritePromise).then(() => clearUnprotectedReviewDraft(p.id, snap));
+        return Promise.resolve(store._idbWritePromise).then(() => clearUnprotectedReviewDraft(p.id, snap));
       }
-      return;
+      return null;
     }
     const at = cur.draftAt = new Date().toISOString();
     const mySeq = ++seq;
     const tokenSnap = latestUnprotectedToken;
     markReviewDraftInFlight(p.id, savedFields);
     const res = store.save({ paperId: p.id, before });
-    if (res.ok) {
-      res.durable.then(() => {
+    if (res.ok && res.durable) {
+      return res.durable.then(() => {
         Object.assign(committed, savedFields);
         acknowledgeReviewDraft(p.id, savedFields, tokenSnap);
         if (mySeq === seq && hint?.isConnected) hint.textContent = '已保存 · ' + fmtDateTime(at);
       }).catch(() => {});
     }
-  }, 550);
+    return null;
+  };
 
-  inspectorFlush = () => autosave.flush?.();
+  const autosave = debounce(() => { commitNow(); }, 550);
+  const immediateSave = createImmediateSingleFlightCommitter(commitNow);
+
+  inspectorFlush = () => {
+    autosave.cancel();
+    immediateSave.flushSync();
+  };
+  const unregisterGlobal = registerReviewEditorFlusher(inspectorFlush);
+  inspectorDispose = () => {
+    autosave.cancel();
+    unregisterGlobal();
+    immediateSave.dispose();
+  };
 
   for (const [key, node] of Object.entries(inputs)) {
     node.oninput = () => {
@@ -337,10 +359,12 @@ function renderQuickInspector(paperId) {
       if (!draftRes.saved) {
         latestUnprotectedToken = Math.max(latestUnprotectedToken, draftRes.unprotectedToken || 0);
         if (hint) hint.textContent = QUOTA_WARNING;
-      } else if (hint) {
-        hint.textContent = '保存中…';
+        autosave.cancel();
+        immediateSave.triggerImmediate();
+      } else {
+        if (hint) hint.textContent = '保存中…';
+        autosave();
       }
-      autosave();
     };
   }
 }
@@ -546,7 +570,7 @@ export function show(container) {
 }
 
 export function destroy() {
-  flushInspectorDraft();
+  flushInspectorDraft(true);
   inspectorId = '';
   if (unsub) { unsub(); unsub = null; }
   if (!current) return;
