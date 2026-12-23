@@ -1,92 +1,76 @@
+// ① 零常驻侧栏（Chromeless Shell）+ 贴边悬浮微胶囊坞（Arc Edge Micro-Dock）
+// 废除 232px 常驻左栏，将 95%+ 画布归还内容；窄屏（<=720px）自动切换为底部居中微胶囊坞，零横向溢出与零 CLS。
+
 import { icon } from './icons.js';
 import { store } from '../state/store.js';
-import { $, $$, html, render } from './dom.js';
+import { $, $$, html, render, toast } from './dom.js';
 import { dueItems, openQuestions } from '../domain/review.js';
 import { compactPaperTitle } from './reading-model.js';
 
-const mobileMedia = matchMedia('(max-width: 899.98px)');
-let lastDrawerTrigger = null;
+let dockPopOpen = false;
+let onOpenCmdPalette = null;
 
-function sidebarFocusables() {
-  const sidebar = $('#sidebar');
-  if (!sidebar) return [];
-  return $$('a[href], button:not(:disabled), [tabindex]:not([tabindex="-1"])', sidebar)
-    .filter(el => !el.hidden && el.offsetParent !== null);
+export function setSidebarCommandHook(fn) {
+  onOpenCmdPalette = fn;
 }
 
-export function syncNavAccessibility() {
-  const sidebar = $('#sidebar');
-  const view = $('#view');
-  const toasts = $('#toasts');
-  if (!sidebar || !view) return;
-  const isReader = document.body.classList.contains('route-read');
-  if (isReader) {
-    sidebar.inert = true;
-    sidebar.setAttribute('aria-hidden', 'true');
-    view.inert = false;
-    if (toasts) toasts.inert = false;
-    return;
-  }
-  sidebar.removeAttribute('aria-hidden');
-  if (mobileMedia.matches) {
-    const open = document.body.classList.contains('nav-drawer-open');
-    sidebar.inert = !open;
-    view.inert = open;
-    if (toasts) toasts.inert = open;
-  } else {
-    sidebar.inert = false;
-    view.inert = false;
-    if (toasts) toasts.inert = false;
-  }
-}
-
-export function openMobileNav(open = true, opts = {}) {
-  const wasOpen = document.body.classList.contains('nav-drawer-open');
-  const sidebar = $('#sidebar');
-  const focusWasInSidebar = !!(sidebar && sidebar.contains(document.activeElement));
-  if (open && !wasOpen) {
-    lastDrawerTrigger = opts.trigger
-      || (document.activeElement instanceof HTMLElement && !sidebar?.contains(document.activeElement) ? document.activeElement : null);
-  }
-  document.body.classList.toggle('nav-drawer-open', !!open);
+export function openMobileNav(open = true) {
+  dockPopOpen = !!open;
+  const pop = $('#dockPopover');
   const shade = $('#navShade');
-  if (shade) shade.hidden = !open;
-  syncNavAccessibility();
-  if (open && mobileMedia.matches && !document.body.classList.contains('route-read')) {
-    const first = $('#sideToggle', sidebar) || sidebarFocusables()[0];
-    first?.focus?.({ preventScroll: true });
-  } else if (!open && wasOpen && (opts.restoreFocus || focusWasInSidebar)) {
-    const target = (lastDrawerTrigger?.isConnected && !lastDrawerTrigger.closest('[inert]') ? lastDrawerTrigger : null)
-      || $('[data-nav-open]');
-    lastDrawerTrigger = null;
-    target?.focus?.({ preventScroll: true });
-  }
+  const toggle = $('#sideToggle');
+  if (pop) pop.hidden = !dockPopOpen;
+  if (shade) shade.hidden = !dockPopOpen;
+  if (toggle) toggle.setAttribute('aria-expanded', String(dockPopOpen));
+  document.body.classList.toggle('nav-drawer-open', dockPopOpen);
 }
 
 export function toggleSidebar() {
-  if (mobileMedia.matches) {
-    const opening = !document.body.classList.contains('nav-drawer-open');
-    openMobileNav(opening, { restoreFocus: !opening });
+  if (document.body.classList.contains('route-read')) {
+    window.dispatchEvent(new CustomEvent('v4:toggle-reader-sheet'));
     return;
   }
-  store.state.layout.sidebarCollapsed = !store.state.layout.sidebarCollapsed;
-  store.save();
-  applySidebar();
+  openMobileNav(!dockPopOpen);
+}
+
+export function applySidebar() {
+  // Chromeless V4 never shifts main#view width; keep attribute state synchronized cleanly.
+  const toggle = $('#sideToggle');
+  if (toggle && !document.body.classList.contains('route-read')) {
+    toggle.setAttribute('aria-expanded', String(dockPopOpen));
+  }
+}
+
+function mostRecentPaper() {
+  const papers = store.state.papers || [];
+  if (!papers.length) return null;
+  if (store.state.current?.paperId) {
+    const cur = papers.find(p => p.id === store.state.current.paperId);
+    if (cur) return cur;
+  }
+  const opened = papers.filter(p => p.lastOpenedAt).sort((a, b) => b.lastOpenedAt.localeCompare(a.lastOpenedAt));
+  return opened[0] || papers.find(p => !p.demo) || papers[0];
+}
+
+function currentRouteName() {
+  const m = /\broute-(\S+)/.exec(document.body.className);
+  return m ? m[1] : 'library';
 }
 
 export function initSidebar() {
-  render($('#brandMark'), icon('book', 14));
-  render($('#sideToggle'), icon('sidebar', 16));
-  const navIcons = { home: 'home', library: 'bookshelf', knowledge: 'layers', settings: 'settings', importBtn: 'plus' };
+  const navIcons = {
+    library: 'kanban',
+    dockReadBtn: 'book',
+    knowledge: 'matrix',
+    sideToggle: 'sidebar',
+    importBtn: 'plus',
+    settings: 'settings',
+  };
   for (const [sel, glyph] of Object.entries(navIcons)) {
-    const el = $('#' + sel) || $('[data-route="' + sel + '"]');
+    const el = $('#' + sel) || $(`#sidebar [data-route="${sel}"]`);
     if (!el) continue;
-    const labelEl = $('.nav-label', el);
-    const label = labelEl ? labelEl.textContent.trim() : el.getAttribute('aria-label') || sel;
-    el.title = el.title || label;
-    el.setAttribute('aria-label', label);
-    const iconSlot = $('.icon', el);
-    if (iconSlot) render(iconSlot, icon(glyph, 16));
+    const slot = $('.icon', el);
+    if (slot) render(slot, icon(glyph, 17));
   }
 
   $('#themeBtn').onclick = () => {
@@ -100,88 +84,68 @@ export function initSidebar() {
     updateSidebar(currentRouteName());
   };
 
-  $('#sideToggle').onclick = () => toggleSidebar();
-  $('#navShade')?.addEventListener('click', () => openMobileNav(false, { restoreFocus: true }));
-
-  mobileMedia.addEventListener('change', () => {
-    if (!mobileMedia.matches) openMobileNav(false);
-    applySidebar();
-    syncNavAccessibility();
+  $('#dockReadBtn')?.addEventListener('click', () => {
+    openMobileNav(false);
+    const target = mostRecentPaper();
+    if (target) {
+      location.hash = '#/read/' + encodeURIComponent(target.id);
+    } else {
+      toast('当前还没有导入论文，可拖入本地 PDF 开始阅读');
+      location.hash = '#/library';
+    }
   });
 
-  // Close mobile drawer when selecting a nav link; delegate expand/open buttons anywhere in #view
-  $('#sidebar').addEventListener('click', e => {
-    if (e.target.closest('a[href]') && mobileMedia.matches) openMobileNav(false);
+  $('#dockCmdBtn')?.addEventListener('click', () => {
+    openMobileNav(false);
+    onOpenCmdPalette?.();
   });
 
-  $('#recentPapers').addEventListener('click', e => {
-    const b = e.target.closest('[data-open]');
-    if (!b) return;
-    if (mobileMedia.matches) openMobileNav(false);
-    location.hash = '#/read/' + encodeURIComponent(b.dataset.open);
+  $('#sideToggle')?.addEventListener('click', () => toggleSidebar());
+  $('#dockPopClose')?.addEventListener('click', () => openMobileNav(false));
+  $('#navShade')?.addEventListener('click', () => openMobileNav(false));
+
+  $('#dockPopover')?.addEventListener('click', e => {
+    const openBtn = e.target.closest('[data-open]');
+    if (openBtn) {
+      openMobileNav(false);
+      location.hash = '#/read/' + encodeURIComponent(openBtn.dataset.open);
+      return;
+    }
+    if (e.target.closest('[data-dock-import]')) {
+      openMobileNav(false);
+      $('#fileInput')?.click();
+      return;
+    }
+    if (e.target.closest('[data-dock-cmd]')) {
+      openMobileNav(false);
+      onOpenCmdPalette?.();
+    }
   });
 
   document.addEventListener('click', e => {
-    const openBtn = e.target.closest('[data-nav-open]');
-    if (openBtn) {
-      openMobileNav(true, { trigger: openBtn });
-    } else if (e.target.closest('[data-nav-expand]')) {
-      store.state.layout.sidebarCollapsed = false;
-      store.save();
-      applySidebar();
+    if (e.target.closest('[data-nav-open]') || e.target.closest('[data-nav-expand]')) {
+      toggleSidebar();
+      return;
+    }
+    if (dockPopOpen && !e.target.closest('#dockPopover, #sidebar')) {
+      openMobileNav(false);
     }
   });
 
   document.addEventListener('keydown', e => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === '\\') {
-      if (document.body.classList.contains('route-read')) return;
       e.preventDefault();
       toggleSidebar();
       return;
     }
-    if (mobileMedia.matches && document.body.classList.contains('nav-drawer-open') && !$('#modal')?.open) {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        openMobileNav(false, { restoreFocus: true });
-        return;
-      }
-      if (e.key === 'Tab') {
-        const items = sidebarFocusables();
-        if (!items.length) return;
-        const first = items[0];
-        const last = items[items.length - 1];
-        const activeEl = document.activeElement;
-        if (e.shiftKey) {
-          if (activeEl === first || !$('#sidebar')?.contains(activeEl)) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else if (activeEl === last || !$('#sidebar')?.contains(activeEl)) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
+    if (e.key === 'Escape' && dockPopOpen && !$('#modal')?.open) {
+      e.preventDefault();
+      openMobileNav(false);
     }
   });
 
   applySidebar();
   updateSidebar();
-}
-
-function currentRouteName() {
-  const m = /\broute-(\S+)/.exec(document.body.className);
-  return m ? m[1] : 'home';
-}
-
-export function applySidebar() {
-  const collapsed = !!store.state.layout.sidebarCollapsed;
-  document.body.classList.toggle('sidebar-collapsed', collapsed);
-  const toggle = $('#sideToggle');
-  if (toggle) {
-    toggle.setAttribute('aria-expanded', String(!collapsed));
-    toggle.title = collapsed ? '展开侧边栏 (Ctrl+\\)' : '收起侧边栏 (Ctrl+\\)';
-  }
-  syncNavAccessibility();
 }
 
 export function updateSidebar(route = '', params = {}) {
@@ -191,72 +155,87 @@ export function updateSidebar(route = '', params = {}) {
   if (theme) {
     theme.title = dark ? '切换至浅色模式' : '切换至深色模式';
     theme.setAttribute('aria-label', theme.title);
-    render(theme, icon(dark ? 'sun' : 'moon', 16));
+    const slot = $('.icon', theme) || theme;
+    render(slot, icon(dark ? 'sun' : 'moon', 17));
   }
 
-  $('#paperCount').textContent = s.papers.length;
+  const countEl = $('#paperCount');
+  if (countEl) {
+    countEl.textContent = String(s.papers.length);
+    countEl.hidden = s.papers.length === 0;
+  }
 
   const due = dueItems(s.knowledge).length;
   const openQ = openQuestions(s).length;
   const urgentCount = due + openQ;
-  const totalKnowledgeNotes = s.notes.length + s.knowledge.length;
   const dueEl = $('#dueCount');
-  if (urgentCount > 0) {
-    dueEl.textContent = urgentCount;
-    dueEl.classList.add('due');
-    dueEl.title = `${openQ ? openQ + ' 个待解疑问' : ''}${openQ && due ? ' · ' : ''}${due ? due + ' 条到期复习' : ''}`;
-    dueEl.hidden = false;
-  } else if (totalKnowledgeNotes > 0) {
-    dueEl.textContent = totalKnowledgeNotes;
-    dueEl.classList.remove('due');
-    dueEl.title = `共 ${totalKnowledgeNotes} 条批注与知识条目`;
-    dueEl.hidden = false;
-  } else {
-    dueEl.textContent = '0';
-    dueEl.classList.remove('due');
-    dueEl.hidden = true;
+  if (dueEl) {
+    if (urgentCount > 0) {
+      dueEl.textContent = String(urgentCount);
+      dueEl.classList.add('due');
+      dueEl.title = `${openQ ? openQ + ' 个待解疑问' : ''}${openQ && due ? ' · ' : ''}${due ? due + ' 条到期复习' : ''}`;
+      dueEl.hidden = false;
+    } else {
+      dueEl.textContent = '0';
+      dueEl.classList.remove('due');
+      dueEl.hidden = true;
+    }
   }
 
-  $$('[data-route]').forEach(a => {
-    const isActive = a.dataset.route === route || (route === 'review' && a.dataset.route === 'library');
-    a.classList.toggle('active', isActive);
-    if (isActive) a.setAttribute('aria-current', 'page');
-    else a.removeAttribute('aria-current');
+  $$('#sidebar [data-route]').forEach(el => {
+    const r = el.dataset.route;
+    const isActive = r === route
+      || (r === 'library' && (route === 'home' || route === 'review'));
+    el.classList.toggle('active', isActive);
+    if (isActive) el.setAttribute('aria-current', 'page');
+    else el.removeAttribute('aria-current');
   });
 
-  // Always keep identical recent papers list across all top-level workspaces (zero layout shift!)
   const recent = s.papers
-    .filter(p => p.lastOpenedAt)
-    .sort((a, b) => b.lastOpenedAt.localeCompare(a.lastOpenedAt))
-    .slice(0, 5);
+    .slice()
+    .sort((a, b) => (b.lastOpenedAt || b.createdAt || '').localeCompare(a.lastOpenedAt || a.createdAt || ''))
+    .slice(0, 7);
 
-  render($('#recentPapers'), recent.length
-    ? recent.map(p => {
-      const page = p.hasPdf && p.readerPos?.page ? `P.${p.readerPos.page}` : '';
-      const active = route === 'read' && params.id === p.id;
-      const reading = p.status === 'reading';
-      return html`<button type="button" class="recent-paper ${active ? 'active' : ''} ${reading ? 'is-reading' : ''}" data-open="${p.id}" title="${p.title}${page ? ' · 当前 ' + page : ''}">
-        <i class="recent-dot" aria-hidden="true"></i>
-        <span class="recent-title">${compactPaperTitle(p.title, 24)}</span>
-        ${page ? html`<span class="recent-page">${page}</span>` : ''}
-      </button>`;
-    })
-    : html`<div class="recent-empty">打开论文后在此快速续读</div>`);
+  const recentHost = $('#recentPapers');
+  if (recentHost) {
+    render(recentHost, recent.length
+      ? recent.map(p => {
+        const page = p.hasPdf && p.readerPos?.page ? `P.${String(p.readerPos.page).padStart(2, '0')}` : '';
+        const active = route === 'read' && params.id === p.id;
+        const reading = p.status === 'reading';
+        return html`<button type="button" class="recent-paper ${active ? 'active' : ''} ${reading ? 'is-reading' : ''}" data-open="${p.id}" title="${p.title}${page ? ' · 当前 ' + page : ''}">
+          <i class="recent-dot" aria-hidden="true"></i>
+          <span class="recent-title">${compactPaperTitle(p.title, 28)}</span>
+          ${page ? html`<span class="recent-page">${page}</span>` : ''}
+        </button>`;
+      })
+      : html`<div class="recent-empty">拖入本地 PDF 文献后在此一键秒切</div>`);
+  }
 
   const status = $('#saveStatus');
   const pill = $('#saveStatusLink');
-  if (store.lastSaveError) {
-    status.textContent = '保存失败，请导出备份';
-    status.className = 'error';
-    if (pill) pill.className = 'save-pill error';
-  } else {
-    const remote = store.storageMode === 'dropbox-local';
-    const syncing = store.syncStatus === 'syncing';
-    status.textContent = syncing
-      ? (remote ? '正在同步本地目录…' : '正在保存…')
-      : (remote ? '本地目录已同步' : '浏览器本地存储');
-    status.className = '';
-    if (pill) pill.className = 'save-pill' + (syncing ? ' syncing' : '');
+  if (status) {
+    if (store.lastSaveError) {
+      status.textContent = '保存失败，请导出备份';
+      status.className = 'sr-only error';
+      if (pill) {
+        pill.classList.add('error');
+        pill.classList.remove('syncing');
+        pill.title = '保存异常，点击检查存储与导出备份';
+      }
+    } else {
+      const remote = store.storageMode === 'dropbox-local';
+      const syncing = store.syncStatus === 'syncing';
+      const msg = syncing
+        ? (remote ? '正在同步本地目录…' : '正在保存…')
+        : (remote ? '本地目录已同步' : '浏览器本地存储');
+      status.textContent = msg;
+      status.className = 'sr-only';
+      if (pill) {
+        pill.classList.remove('error');
+        pill.classList.toggle('syncing', syncing);
+        pill.title = `设置与数据备份（${msg}）`;
+      }
+    }
   }
-  syncNavAccessibility();
 }

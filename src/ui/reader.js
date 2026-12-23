@@ -1,10 +1,18 @@
 import { legacyFraction } from '../domain/legacy-position.js';
-import { readerHeader, pageControls, bindPaging, updateZoomLabel, updatePager } from './reader-controls.js';
+import {
+  readerHeader,
+  updateZoomLabel,
+  updatePager,
+  bindPaging,
+  renderFilmstripCards,
+} from './reader-controls.js';
 import { listeners } from './controls.js';
 import { placeTools } from './reading-model.js';
 import { composeNote } from './note-composer.js';
 import { icon } from './icons.js';
-// Reader: PDF or text view on the left, assistant on the right, selection toolbar and popovers.
+// Chromeless Reader V4: Full-screen cotton paper canvas + Top Dynamic Reading Island (with Page Filmstrip Scrubber)
+// + Contextual Selection Popover + Region Crop-to-PiP Floating Magnetic Cards + Frameless Dual-Paper Split View
+// + Zero-CLS Floating Glass Outline/Notes/Review/Discussion Sheets.
 import { store, paperById } from '../state/store.js';
 import { isSingleWordTerm } from '../domain/knowledge.js';
 import { dbGet, dbGetTranslation, dbPutTranslation, dbDeleteTranslation } from '../state/db.js';
@@ -16,8 +24,11 @@ import { newNote, newEvent, PAPER_STATUS } from '../state/schema.js';
 import { $, $$, html, raw, esc, render, toast, modal, closeModal, choiceDialog, confirmDialog, markdownLite, debounce, fmtDateTime } from './dom.js';
 import { PdfView } from './pdfview.js';
 import { mountAssistant } from './assistant.js';
-import { paragraphize, makeTextAnchor, resolveTextAnchor, marksForParagraph, segmentText, makePdfAnchor, locateQuote, dehyphenate,
-  HIGHLIGHT_COLORS, highlightColorMeta, detectReferenceAt, findBibEntries, findCitingContexts, findTargetCaption, searchPage } from '../domain/anchors.js';
+import {
+  paragraphize, makeTextAnchor, resolveTextAnchor, marksForParagraph, segmentText, makePdfAnchor,
+  locateQuote, dehyphenate, HIGHLIGHT_COLORS, highlightColorMeta, detectReferenceAt, findBibEntries,
+  findCitingContexts, findTargetCaption, searchPage,
+} from '../domain/anchors.js';
 import { ensureSession, endSession, touchSession } from '../domain/session.js';
 import { editKnowledgeModal } from './knowledge.js';
 import { DEMO_TEXT } from '../data/demo-paper.js';
@@ -27,6 +38,17 @@ import { lookupWord, isSingleWord } from './dictionary.js';
 import { addToVocab, findVocab, sentenceAround } from '../domain/vocab.js';
 import { isShortPhrase } from '../ai/prompts.js';
 import { newEvent as mkEvent } from '../state/schema.js';
+import { readV4Prefs, writeV4Prefs, normalizeCropRect } from './v4-state.js';
+import {
+  pinRegionCrop,
+  pinWholePage,
+  pinNoteCard,
+  pinReviewCard,
+  getPinnedPagesForPaper,
+  getPinnedRegionsForPage,
+} from './pip-cards.js';
+import { createSplitReader } from './split-reader.js';
+import { openCommandPalette } from './command-palette.js';
 
 let R = null;
 const narrow = matchMedia('(max-width: 960px)');
@@ -34,9 +56,51 @@ const narrow = matchMedia('(max-width: 960px)');
 const notesFor = id => store.state.notes.filter(n => n.paperId === id);
 const textOf = paper => paper.excerptText || (paper.demo ? DEMO_TEXT : '');
 
+export function getActiveReaderController() {
+  return R;
+}
+
+export function getActivePdfIfMatches(paperId) {
+  return R && R.paper?.id === paperId && R.pdf ? R.pdf : null;
+}
+
+export function jumpActiveReaderToCard(card) {
+  if (!card) return;
+  if (R && R.paper?.id === card.paperId) {
+    if (R.view === 'pdf' && R.pdf && card.page) {
+      navigatePdf(card.page, { rect: card.rect, recordHistory: true });
+      return;
+    }
+    if (card.noteId) {
+      const n = store.state.notes.find(x => x.id === card.noteId);
+      if (n?.anchor) { jumpTo(n.anchor, n.quote); return; }
+    }
+    return;
+  }
+  const targetHash = card.page
+    ? `#/read/${encodeURIComponent(card.paperId)}/page/${card.page}`
+    : `#/read/${encodeURIComponent(card.paperId)}`;
+  location.hash = targetHash;
+}
+
+export function triggerActivePipCropMode() {
+  if (!R) return;
+  setPipCropMode(!R.pipCropMode);
+}
+
+export function triggerActiveSplitView(paperId = null, page = null) {
+  if (!R?.split) return;
+  if (paperId) R.split.open(paperId, page);
+  else R.split.toggle();
+  syncSplitLayout();
+}
+
 export async function show(container, { id, sub = null, target = null }) {
   const paper = paperById(id);
-  if (!paper) { render(container, html`<div class="page"><div class="empty">找不到这篇论文。<a href="#/library">回到论文库</a></div></div>`); return; }
+  if (!paper) {
+    render(container, html`<div class="page"><div class="empty">找不到这篇论文。<a href="#/library">回到论文库</a></div></div>`);
+    return;
+  }
   const s = store.state;
   s.current.paperId = id;
   paper.lastOpenedAt = new Date().toISOString();
@@ -44,34 +108,74 @@ export async function show(container, { id, sub = null, target = null }) {
   ensureSession(s, id);
   store.save();
 
-  // PDF papers always open the PDF; the text view is only for papers that have no PDF (pasted text).
-  R = { paper, container, view: paper.demo ? 'text' : paper.hasPdf ? 'pdf' : 'text', pdf: null, sel: null, focus: false, off: [], assistant: null, text: '', paras: [], textSource: 'none', pageParas: {}, history: [], tr: { map: {}, meta: null, running: null, loaded: false } };
+  const prefs = readV4Prefs();
 
-  R.drawerOpen = false;
+  R = {
+    paper,
+    container,
+    view: paper.demo ? 'text' : paper.hasPdf ? 'pdf' : 'text',
+    pdf: null,
+    split: null,
+    sel: null,
+    focus: false,
+    sheetOpen: false, // Chromeless V4: floating glass sheet closed by default so 95%+ canvas belongs to paper & PiP!
+    filmstripOpen: !!prefs.filmstripOpen,
+    filmThumbs: new Map(),
+    sectionByPage: new Map(),
+    pipCropMode: false,
+    regionMode: false,
+    off: [],
+    assistant: null,
+    text: '',
+    paras: [],
+    textSource: 'none',
+    pageParas: {},
+    history: [],
+    tr: { map: {}, meta: null, running: null, loaded: false },
+  };
+
   R.position = paper.readerPos || (paper.readerPos = {});
-  render(container, html`<div class="reader">
-    ${readerHeader(paper)}
+  render(container, html`<div class="reader chromeless-reader">
+    ${readerHeader(paper, { filmstripOpen: R.filmstripOpen })}
+    <div class="crop-mode-banner" id="cropModeBanner" hidden>
+      <span id="cropModeText">⚲ 框选钉图模式：在任意 PDF 页面拖拽框选图表、表格或公式，即刻生成画中画悬浮钉卡</span>
+      <button type="button" class="btn btn-sm btn-ghost" id="cancelCropModeBtn">取消 (Esc)</button>
+    </div>
     <div class="reader-body">
-      <div class="doc-column">
-        <div class="doc" id="doc"></div>
-        ${pageControls()}
+      <div class="reader-stage" id="readerStage">
+        <div class="doc-column">
+          <div class="doc" id="doc"></div>
+        </div>
+        <div class="split-column" id="splitPane" hidden></div>
       </div>
-      <nav class="pdf-panel" id="outlinePanel" aria-label="目录" hidden>
-        <div class="row-between"><strong id="outlineTitle">目录</strong><button class="icon-btn" aria-label="关闭目录" data-panel-close>×</button></div>
+
+      <!-- 边缘悬浮抽屉（Floating Glass Popover Sheets · 0 CLS 零像素水平偏移） -->
+      <nav class="pdf-panel floating-glass-sheet" id="outlinePanel" aria-label="目录大纲" hidden>
+        <div class="row-between"><strong id="outlineTitle">目录大纲</strong><button type="button" class="icon-btn" aria-label="关闭目录" data-panel-close>×</button></div>
         <div id="outlineItems"></div>
       </nav>
-      <div class="pdf-panel" id="searchPanel" role="search" hidden>
+      <div class="pdf-panel floating-glass-sheet" id="searchPanel" role="search" hidden>
         <input type="search" id="searchInput" placeholder="搜索整篇 PDF" aria-label="搜索整篇 PDF">
         <span class="small muted" aria-live="polite" id="searchCount"></span>
-        <button class="icon-btn" id="searchPrev" aria-label="上一个" title="上一个 (Shift + Enter)">↑</button>
-        <button class="icon-btn" id="searchNext" aria-label="下一个" title="下一个 (Enter)">↓</button>
-        <button class="icon-btn" data-panel-close aria-label="关闭搜索">×</button>
+        <button type="button" class="icon-btn" id="searchPrev" aria-label="上一个" title="上一个 (Shift + Enter)">↑</button>
+        <button type="button" class="icon-btn" id="searchNext" aria-label="下一个" title="下一个 (Enter)">↓</button>
+        <button type="button" class="icon-btn" data-panel-close aria-label="关闭搜索">×</button>
       </div>
-      <div class="reader-divider" id="divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="调整助手宽度"></div>
-      <aside class="assistant" id="assistant"></aside>
-      <button id="drawerShade" aria-label="收起侧栏" tabindex="-1"></button>
+      <div class="reader-divider" id="divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="调整悬浮抽屉宽度" hidden></div>
+      <aside class="assistant floating-assistant-sheet" id="assistant"></aside>
+      <button type="button" id="drawerShade" aria-label="收起悬浮抽屉" tabindex="-1"></button>
     </div>
   </div>`);
+
+  R.split = createSplitReader({
+    host: $('#splitPane'),
+    primaryPaper: () => R?.paper || paper,
+    getPrimaryPage: () => R?.pdf?.current || 1,
+    onSwapToPrimary: (nextPaperId, nextPage) => {
+      location.hash = `#/read/${encodeURIComponent(nextPaperId)}/page/${nextPage}`;
+    },
+    onClose: () => syncSplitLayout(),
+  });
 
   applyLayout();
   R.assistant = mountAssistant($('#assistant'), {
@@ -103,14 +207,29 @@ export async function show(container, { id, sub = null, target = null }) {
     onNotesChanged: refreshMarks,
     onRefresh: refreshMarkers,
   });
+
   wire();
   const reader = R;
   await showDoc();
   if (R !== reader) return;
+
+  // Handle pending command-palette triggers
+  if (window.__v4PendingPipCrop) {
+    window.__v4PendingPipCrop = false;
+    setPipCropMode(true);
+  }
+  if (window.__v4PendingSplit) {
+    const sp = window.__v4PendingSplit;
+    window.__v4PendingSplit = null;
+    await R.split.open(sp.paperId, sp.page);
+    syncSplitLayout();
+  }
+
   const parts = location.hash.split('/');
   const intent = sub || (parts[3] ? decodeURIComponent(parts[3]) : '');
   const targetId = target || (parts[4] ? decodeURIComponent(parts[4]) : '');
   if (intent === 'notes' || intent === 'questions') {
+    toggleAssistant(true);
     R.assistant.openNotes(intent === 'questions' ? 'question' : 'all');
     history.replaceState(null, '', '#/read/' + encodeURIComponent(id));
   } else if (intent === 'review') {
@@ -120,14 +239,20 @@ export async function show(container, { id, sub = null, target = null }) {
   } else if (intent === 'note' && targetId) {
     const note = store.state.notes.find(n => n.id === targetId && n.paperId === id);
     if (note) {
-      if (!narrow.matches) R.assistant.showNote(note.id);
+      if (!narrow.matches) {
+        toggleAssistant(true);
+        R.assistant.showNote(note.id);
+      }
       if (note.anchor) jumpTo(note.anchor, note.quote);
     }
     history.replaceState(null, '', '#/read/' + encodeURIComponent(id));
   } else if (intent === 'event' && targetId) {
     const ev = store.state.events.find(e => e.id === targetId && e.paperId === id);
     if (ev) {
-      if (!narrow.matches) R.assistant.showEvent(ev.id);
+      if (!narrow.matches) {
+        toggleAssistant(true);
+        R.assistant.showEvent(ev.id);
+      }
       if (ev.anchor) jumpTo(ev.anchor, ev.quote);
     }
     history.replaceState(null, '', '#/read/' + encodeURIComponent(id));
@@ -157,36 +282,57 @@ export async function destroy() {
   clearTimeout(R.searchTimer);
   document.body.dataset.theme = store.state.settings.theme || 'light';
   for (const off of R.off) off();
+  if (R.split) R.split.destroy();
   if (R.pdf) R.pdf.destroy();
   if (R.tr && R.tr.running) R.tr.running.abort();
   if (R.assistant) R.assistant.destroy();
   R.disposeEdit?.();
-  hideToolbar(); hidePopover();
-  document.body.classList.remove('assistant-hidden', 'reader-focus', 'reader-resizing', 'region-mode');
+  hideToolbar();
+  hidePopover();
+  document.body.classList.remove('assistant-hidden', 'reader-focus', 'reader-resizing', 'region-mode', 'pip-crop-mode');
   R = null;
 }
 
 function toggleAssistant(visible) {
-  if (visible) { R.focus = false; setPanel(); }
-  if (narrow.matches) R.drawerOpen = visible;
-  else if (store.state.layout.assistantVisible !== visible) {
-    store.state.layout.assistantVisible = visible;
-    store.save();
+  if (!R) return;
+  if (visible) {
+    R.focus = false;
+    setPanel();
   }
+  R.sheetOpen = !!visible;
   applyLayout();
 }
 
+function syncSplitLayout() {
+  if (!R) return;
+  const isSplit = !!R.split?.isOpen();
+  const stage = $('#readerStage');
+  if (stage) stage.classList.toggle('is-split', isSplit);
+  const btn = $('#splitViewBtn');
+  if (btn) {
+    btn.classList.toggle('active', isSplit);
+    btn.setAttribute('aria-pressed', String(isSplit));
+  }
+}
+
 function applyLayout() {
+  if (!R) return;
   const l = store.state.layout;
-  document.documentElement.style.setProperty('--assistant-w', Math.max(320, Math.min(760, l.assistantWidth || 440)) + 'px');
-  const open = !R.focus && (narrow.matches ? R.drawerOpen : l.assistantVisible !== false);
+  document.documentElement.style.setProperty('--assistant-w', Math.max(340, Math.min(680, l.assistantWidth || 420)) + 'px');
+  const open = !R.focus && !!R.sheetOpen;
   document.body.classList.toggle('assistant-hidden', !open);
-  $('#assistantRail').setAttribute('aria-expanded', String(open));
-  document.body.classList.toggle('reader-focus', !!(R && R.focus));
+  const rail = $('#assistantRail');
+  if (rail) rail.setAttribute('aria-expanded', String(open));
+  const dockToggle = $('#sideToggle');
+  if (dockToggle) dockToggle.setAttribute('aria-expanded', String(open || !$('#outlinePanel')?.hidden));
+  const divider = $('#divider');
+  if (divider) divider.hidden = !open || narrow.matches;
+  document.body.classList.toggle('reader-focus', !!R.focus);
   const f = $('#focusBtn');
-  f.title = R.focus ? '退出专注（F）' : '专注模式（F）';
-  $('span', f).textContent = R.focus ? '退出专注' : '专注';
-  f.setAttribute('aria-pressed', String(R.focus));
+  if (f) {
+    f.title = R.focus ? '退出专注模式 (F)' : '沉浸专注模式 (F)';
+    f.setAttribute('aria-pressed', String(R.focus));
+  }
 }
 
 async function getCurrentPageContext(page) {
@@ -205,16 +351,115 @@ async function getCurrentPageContext(page) {
   return { page, source: `第 ${page} 页 · 范围 ${first}–${last} 页`, text: hasText ? parts.join('\n\n') : '' };
 }
 
+// ---------- Filmstrip & Section Indicator ----------
+function syncCurrentSectionBadge() {
+  if (!R?.pdf) return;
+  const secEl = $('#islandSection');
+  if (!secEl) return;
+  const cur = R.pdf.current;
+  let label = R.sectionByPage.get(cur) || '';
+  if (!label && R.outline?.length) {
+    for (const entry of R.outline) {
+      if (entry.page <= cur) label = entry.title;
+      else break;
+    }
+  }
+  if (label) {
+    secEl.textContent = label.length > 16 ? label.slice(0, 15) + '…' : label;
+    secEl.hidden = false;
+  } else {
+    secEl.hidden = true;
+  }
+}
+
+function refreshFilmstrip() {
+  if (!R?.pdf) return;
+  renderFilmstripCards({
+    pdf: R.pdf,
+    notes: notesFor(R.paper.id),
+    pinnedPages: getPinnedPagesForPaper(R.paper.id),
+    sectionByPage: R.sectionByPage,
+    thumbCache: R.filmThumbs,
+  });
+  if (R.filmstripOpen) hydrateFilmstripThumbs();
+}
+
+async function hydrateFilmstripThumbs() {
+  if (!R?.pdf || !R.filmstripOpen) return;
+  const reader = R;
+  const pdf = reader.pdf;
+  const maxThumbPages = Math.min(pdf.pageCount, 24);
+  for (let num = 1; num <= maxThumbPages; num++) {
+    if (R !== reader || !reader.filmstripOpen || pdf.destroyed) return;
+    if (reader.filmThumbs.has(num)) continue;
+    try {
+      const url = await pdf.renderPageImage(num, { maxWidth: 210, quality: 0.62 });
+      if (!url || R !== reader || pdf.destroyed) return;
+      reader.filmThumbs.set(num, url);
+      const card = $(`#filmstripTrack [data-film-page="${num}"]`);
+      if (card && !$('.film-thumb-wrap', card)) {
+        const top = $('.film-top', card);
+        if (top) top.insertAdjacentHTML('afterend', `<div class="film-thumb-wrap"><img class="film-thumb" src="${url}" alt="P.${String(num).padStart(2, '0')}"></div>`);
+      }
+    } catch {}
+  }
+}
+
+function toggleFilmstrip(forceOpen = null) {
+  if (!R || R.view !== 'pdf' || !R.pdf) return;
+  R.filmstripOpen = forceOpen !== null ? !!forceOpen : !R.filmstripOpen;
+  writeV4Prefs({ filmstripOpen: R.filmstripOpen });
+  const island = $('#dynamicIsland');
+  const tray = $('#filmstripTray');
+  const btn = $('#filmstripToggle');
+  if (island) island.classList.toggle('is-expanded', R.filmstripOpen);
+  if (tray) tray.hidden = !R.filmstripOpen;
+  if (btn) btn.setAttribute('aria-expanded', String(R.filmstripOpen));
+  if (R.filmstripOpen) {
+    refreshFilmstrip();
+    const curCard = $(`#filmstripTrack [data-film-page="${R.pdf.current}"]`);
+    curCard?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }
+}
+
+async function precomputeSectionLabels() {
+  if (!R?.pdf) return;
+  const reader = R;
+  try {
+    let outline = await reader.pdf.getOutlineItems();
+    if (R !== reader) return;
+    if (!outline.length && reader.pdf.pageCount <= 40) {
+      const pages = await documentPages();
+      if (R !== reader) return;
+      outline = extractSmartOutline(pages.map(p => ({ ...p, paras: pageParas(p.page, p.lines) })));
+    }
+    if (R !== reader) return;
+    if (outline.length) {
+      reader.outline = outline;
+      for (const entry of outline) {
+        if (!reader.sectionByPage.has(entry.page)) {
+          const short = entry.title.replace(/^\s*(section|chapter)\s+/i, '§').slice(0, 14);
+          reader.sectionByPage.set(entry.page, short);
+        }
+      }
+      syncCurrentSectionBadge();
+      refreshFilmstrip();
+    }
+  } catch {}
+}
+
 // ---------- document views ----------
 async function showDoc() {
   const doc = $('#doc');
   const paper = R.paper;
   if (R.pdf) { R.pdf.destroy(); R.pdf = null; }
   const rb = $('#regionBtn'); if (rb) rb.hidden = !(R.view === 'pdf' && paper.hasPdf);
+  const pb = $('#pipCropBtn'); if (pb) pb.hidden = !(R.view === 'pdf' && paper.hasPdf);
   if (R.regionMode) setRegionMode(false);
+  if (R.pipCropMode) setPipCropMode(false);
   const pager = $('#controls');
-  $('#pdfTools').hidden = true;
   R.assistant.updateContext();
+
   if (R.view === 'pdf' && paper.hasPdf) {
     doc.className = 'doc';
     render(doc, html`<div class="doc-status"><span>正在加载 PDF…</span></div>`);
@@ -231,7 +476,13 @@ async function showDoc() {
     const pos = R.position;
     R.restoring = true;
     R.pdf = new PdfView(doc, {
-      onPageChange: () => { updatePager(R.pdf); R.assistant.updateContext(); savePosition(); },
+      onPageChange: () => {
+        updatePager(R.pdf);
+        syncCurrentSectionBadge();
+        R.assistant.updateContext();
+        savePosition();
+      },
+      onRendered: num => drawPinnedCropAnchorsOnPage(num),
       onScale: () => updateZoomLabel(R.pdf),
     });
     const pdf = R.pdf;
@@ -254,7 +505,6 @@ async function showDoc() {
     if (R?.pdf !== pdf) return;
     updateTransBar();
     if (Object.keys(R.tr.map).length) {
-      // Parse all pages in the background so the saved translation can be matched and shown.
       try {
         await pdfParagraphs();
         if (R?.pdf !== pdf) return;
@@ -263,30 +513,34 @@ async function showDoc() {
       } catch (error) { console.warn('译文排版失败', error); }
     }
     if (R?.pdf !== pdf) return;
-    // Only expose page controls once the final layout can accept navigation.
     pager.hidden = false;
     $('#pager').hidden = false;
     $('#pdfTools').hidden = false;
     $('#nightBtn').hidden = false;
     $('#pageTotal').textContent = pdf.pageCount;
+
     const fraction = legacyFraction(pos, pdf.pages, store.state.layout, {
       width: window.innerWidth, height: window.innerHeight,
       scrollbar: doc.offsetWidth - doc.clientWidth,
     }, pdf.side);
-    // An estimated point must not silently replace the original pixel
-    // checkpoint. Keep one independent, reusable copy, never a history.
     if (!Number.isFinite(pos.fraction) && pos.scrollTop > 0 && !pos.legacy) {
-      const {sidebarCollapsed,assistantVisible,assistantWidth} = store.state.layout;
-      pos.legacy = {page:pos.page || 1, scrollTop:pos.scrollTop, zoom:pos.zoom,
-        layout:{sidebarCollapsed,assistantVisible,assistantWidth}};
+      const { sidebarCollapsed, assistantVisible, assistantWidth } = store.state.layout;
+      pos.legacy = {
+        page: pos.page || 1, scrollTop: pos.scrollTop, zoom: pos.zoom,
+        layout: { sidebarCollapsed, assistantVisible, assistantWidth },
+      };
     }
-    if (pos.legacy) offerOldPosition(pdf,pos.legacy);
+    if (pos.legacy) offerOldPosition(pdf, pos.legacy);
     pdf.restorePosition(pos.page || 1, fraction);
     updatePager(R.pdf);
+    refreshFilmstrip();
+    precomputeSectionLabels();
     R.restoring = false;
   } else {
     doc.className = 'doc text-mode';
     pager.hidden = true;
+    $('#outlineBtn').hidden = true;
+    $('#searchBtn').hidden = true;
     await loadTextSource();
     if (!R || R.paper !== paper || R.view !== 'text') return;
     renderText();
@@ -296,8 +550,22 @@ async function showDoc() {
   }
 }
 
-// The text view (papers without a PDF) shows the pasted text. Translations are keyed by paragraph
-// content, so they survive re-pasting unchanged paragraphs.
+function drawPinnedCropAnchorsOnPage(pageNum) {
+  if (!R?.pdf) return;
+  const pageObj = R.pdf.pages[pageNum - 1];
+  if (!pageObj?.rendered) return;
+  pageObj.el.querySelectorAll('.pdf-pip-anchor').forEach(n => n.remove());
+  const pinned = getPinnedRegionsForPage(R.paper.id, pageNum);
+  for (const c of pinned) {
+    const tag = document.createElement('div');
+    tag.className = 'pdf-pip-anchor';
+    tag.style.left = Math.min(82, (c.rect.x + c.rect.w) * 100 - 12) + '%';
+    tag.style.top = Math.max(1, c.rect.y * 100) + '%';
+    tag.textContent = '⚲ 已钉在悬浮窗';
+    pageObj.el.append(tag);
+  }
+}
+
 async function loadTextSource() {
   R.textSource = textOf(R.paper) ? 'paste' : 'none';
   await loadTranslation();
@@ -306,7 +574,10 @@ async function loadTextSource() {
 async function loadTranslation() {
   if (R.tr.loaded) return;
   const paper = R.paper;
-  try { const t = await dbGetTranslation(paper.id); if (t && t.map && R && R.paper === paper) { R.tr.map = t.map; R.tr.meta = t.meta || null; } } catch (err) { console.error(err); }
+  try {
+    const t = await dbGetTranslation(paper.id);
+    if (t && t.map && R && R.paper === paper) { R.tr.map = t.map; R.tr.meta = t.meta || null; }
+  } catch (err) { console.error(err); }
   if (R && R.paper === paper) R.tr.loaded = true;
 }
 
@@ -323,7 +594,10 @@ function renderText() {
     return;
   }
   const notes = notesFor(paper.id).filter(n => n.anchor && n.anchor.kind === 'text');
-  const marks = notes.map(n => { const loc = resolveTextAnchor(text, n.anchor); return loc ? { id: n.id, kind: n.type, color: n.color, start: loc.start, end: loc.end } : null; }).filter(Boolean);
+  const marks = notes.map(n => {
+    const loc = resolveTextAnchor(text, n.anchor);
+    return loc ? { id: n.id, kind: n.type, color: n.color, start: loc.start, end: loc.end } : null;
+  }).filter(Boolean);
   const showZh = !!paper.showTranslation;
   const blocks = R.paras.map(p => {
     if (isPageMarker(p.text)) return `<div class="page-mark" data-start="${p.start}" data-end="${p.end}">${esc(p.text.slice(1, -1))}</div>`;
@@ -386,7 +660,6 @@ async function translateAll() {
   startTranslation();
 }
 
-// Paragraphs of one PDF page, reflowed from the text lines (cached per page).
 function pageParas(n, lines = null) {
   if (R.pageParas[n]) return R.pageParas[n];
   const src = lines || (R.pdf ? R.pdf.pageLines(n) : []);
@@ -446,8 +719,6 @@ async function startTranslation() {
   updateTransBar();
 }
 
-// Keep vertical alignment on short single-column pages. Dense translations and multi-column
-// pages flow normally, so the row grows with the translation without clipping its last lines.
 function renderSidePage(num, el, page) {
   if (!R?.pdf) return;
   if (el._hover) clearSourceMarks(el);
@@ -524,7 +795,6 @@ function clearSourceMarks(el) {
   el.previousElementSibling.querySelectorAll('.zh-src').forEach(b => b.remove());
 }
 
-// Paragraphs of the current document that already have a translation.
 function coverage() {
   const paras = R.view === 'pdf' ? Object.values(R.pageParas).flat() : R.paras;
   let n = 0;
@@ -562,18 +832,22 @@ async function clearTranslation(paper) {
     R.tr.map = {}; R.tr.meta = null;
     return true;
   } catch (err) {
-    toast('译文删除未确认，请重新加载后核对。' + err.message, {type:'error'});
+    toast('译文删除未确认，请重新加载后核对。' + err.message, { type: 'error' });
     return false;
   }
 }
 
 async function onTransMenu() {
   const paper = R.paper;
-  const choice = await choiceDialog({ title: '译文', message: R.tr.meta ? `已有译文：${R.tr.meta.model || ''} · ${fmtDateTime(R.tr.meta.at)}。鼠标放在译文段落上会标出对应的原文。` : '', choices: [
-    { id: 'continue', label: '继续翻译', desc: '只翻译还没有译文的段落' },
-    { id: 'redo', label: '重新翻译', desc: '丢弃已有译文，重新调用模型' },
-    { id: 'clear', label: '删除译文', desc: '从本机删除这篇论文的译文' },
-  ] });
+  const choice = await choiceDialog({
+    title: '译文',
+    message: R.tr.meta ? `已有译文：${R.tr.meta.model || ''} · ${fmtDateTime(R.tr.meta.at)}。鼠标放在译文段落上会标出对应的原文。` : '',
+    choices: [
+      { id: 'continue', label: '继续翻译', desc: '只翻译还没有译文的段落' },
+      { id: 'redo', label: '重新翻译', desc: '丢弃已有译文，重新调用模型' },
+      { id: 'clear', label: '删除译文', desc: '从本机删除这篇论文的译文' },
+    ],
+  });
   if (!choice) return;
   if (choice === 'continue') return translateAll();
   if (choice === 'redo' && !await confirmDialog({ title: '重新翻译全文？', message: '已有的译文会被丢弃，重新调用模型翻译。', confirmText: '重新翻译', danger: true })) return;
@@ -588,29 +862,36 @@ async function onTextBarClick(b) {
   const paper = R.paper;
   if (b.dataset.src === 'paste') return pasteModal();
   if (b.dataset.src === 'reimport') return $('#fileInput').click();
-  const act = b.dataset.tr;
-  if (act === 'toggle') { paper.showTranslation = b.checked; store.save(); renderText(); updateTransBar(); }
-  else if (act === 'start') translateAll();
-  else if (act === 'stop') { if (R.tr.running) R.tr.running.abort(); }
-  else if (act === 'redo') {
+  const actName = b.dataset.tr;
+  if (actName === 'toggle') { paper.showTranslation = b.checked; store.save(); renderText(); updateTransBar(); }
+  else if (actName === 'start') translateAll();
+  else if (actName === 'stop') { if (R.tr.running) R.tr.running.abort(); }
+  else if (actName === 'redo') {
     if (!await confirmDialog({ title: '重新翻译全文？', message: '已有的译文会被丢弃，重新调用模型翻译。', confirmText: '重新翻译', danger: true })) return;
     if (!await clearTranslation(paper)) return;
     translateAll();
   }
 }
 
+export function refreshActiveReaderMarks() {
+  refreshMarks();
+}
+
 function refreshMarks() {
   if (!R) return;
-  if (R.view === 'pdf' && R.pdf) R.pdf.setHighlights(notesFor(R.paper.id));
-  else if (R.view === 'text') { const top = $('#doc').scrollTop; renderText(); $('#doc').scrollTop = top; }
+  if (R.view === 'pdf' && R.pdf) {
+    R.pdf.setHighlights(notesFor(R.paper.id));
+    for (const p of R.pdf.pages) if (p.rendered) drawPinnedCropAnchorsOnPage(p.num);
+    refreshFilmstrip();
+  } else if (R.view === 'text') {
+    const top = $('#doc').scrollTop;
+    renderText();
+    $('#doc').scrollTop = top;
+  }
   refreshMarkers();
   if (R.assistant) R.assistant.refresh();
 }
 
-const AI_ACTIONS = ['translate', 'explain', 'summarize', 'ask'];
-
-// Note markers on PDF pages: one small tag right after the text a comment or question belongs to.
-// Highlights are visible on their own and translations are not notes, so neither gets a marker.
 function refreshMarkers() {
   if (!R || !R.pdf || R.view !== 'pdf') return;
   const items = [];
@@ -629,15 +910,15 @@ function colorChoices(color, compact = false) {
 
 function noteCard(n) {
   hidePopover();
+  toggleAssistant(true);
   R.assistant.showNote(n.id);
 }
 
-// A margin marker may hold several notes and answers; list them, or open directly when there is one.
 function markerPopover(ids, rect) {
   const notes = ids.map(id => store.state.notes.find(x => x.id === id)).filter(Boolean);
   const events = ids.map(id => store.state.events.find(x => x.id === id)).filter(Boolean);
   if (notes.length === 1 && !events.length) return noteCard(notes[0], rect);
-  if (events.length === 1 && !notes.length) { R.assistant.showEvent(events[0].id); return; }
+  if (events.length === 1 && !notes.length) { toggleAssistant(true); R.assistant.showEvent(events[0].id); return; }
   const pop = $('#popover');
   const names = { translate: '翻译', explain: '解释', summarize: '总结', ask: '提问' };
   render(pop, html`<div class="pop-head"><span class="badge badge-accent">这一处的记录</span><span class="muted">${notes.length + events.length} 条</span><button class="icon-btn" data-close aria-label="关闭">×</button></div>
@@ -648,10 +929,10 @@ function markerPopover(ids, rect) {
   placePopover(rect);
   pop.querySelector('[data-close]').onclick = hidePopover;
   pop.querySelectorAll('[data-note-id]').forEach(b => b.onclick = () => { const n = store.state.notes.find(x => x.id === b.dataset.noteId); if (n) noteCard(n, rect); });
-  pop.querySelectorAll('[data-event-id]').forEach(b => b.onclick = () => { hidePopover(); R.assistant.showEvent(b.dataset.eventId); });
+  pop.querySelectorAll('[data-event-id]').forEach(b => b.onclick = () => { hidePopover(); toggleAssistant(true); R.assistant.showEvent(b.dataset.eventId); });
 }
 
-// ---------- selection ----------
+// ---------- selection & contextual popover ----------
 function readSelection() {
   if (!R) return null;
   if (R.view === 'pdf' && R.pdf) {
@@ -679,8 +960,6 @@ function readSelection() {
   return { quote, quoteClean: quote, anchor: makeTextAnchor(R.text, start, end), context: R.text.slice(Math.max(0, start - 400), end + 400).replace(/\s+/g, ' ').trim(), bounding: range.getBoundingClientRect() };
 }
 
-
-
 function showToolbar(rect) {
   const tb = $('#selToolbar');
   R.assistant.updateContext();
@@ -688,7 +967,9 @@ function showToolbar(rect) {
   const pos = placeTools(rect, { width: tb.offsetWidth, height: tb.offsetHeight }, { width: innerWidth, height: innerHeight });
   tb.style.left = pos.left + 'px';
   tb.style.top = pos.top + 'px';
+  tb.dataset.placement = pos.top < rect.top ? 'above' : 'below';
 }
+
 function hideToolbar() { const tb = $('#selToolbar'); if (tb) tb.hidden = true; }
 
 function clearSelection() {
@@ -698,21 +979,22 @@ function clearSelection() {
   R.assistant.updateContext();
 }
 
-// Selection handles (touch), shift+arrow extension and double-click all change the selection without a
-// mouseup; keep the stored selection and the toolbar in step with what is actually selected.
 const onSelectionChange = debounce(() => {
   if (!R) return;
-  if ($('#modal').open || R.disposeEdit) return;
+  if ($('#modal').open || R.disposeEdit || R.pipCropMode || R.regionMode) return;
   const sel = window.getSelection();
-  if (!sel || sel.isCollapsed) return;
+  if (!sel || sel.isCollapsed) {
+    if (!$('#selToolbar').hidden) hideToolbar();
+    return;
+  }
   const info = readSelection();
   if (info) { R.sel = info; showToolbar(info.bounding); }
 }, 120);
 
 function onMouseUp(e) {
   if (!e.target || e.target.nodeType !== 1) return;
-  if (!R) return;
-  if (R.disposeEdit || e.target.closest('#selToolbar, #popover, dialog, .assistant, .reader-bar, .pdf-panel')) return;
+  if (!R || R.pipCropMode || R.regionMode) return;
+  if (R.disposeEdit || e.target.closest('#selToolbar, #popover, dialog, .assistant, .dynamic-island, .pdf-panel, .pip-card, #cmdPalette')) return;
   setTimeout(() => {
     if (!R) return;
     const sel = readSelection();
@@ -721,16 +1003,88 @@ function onMouseUp(e) {
   }, 0);
 }
 
-// ---------- actions ----------
+// Graceful local contextual prompt builder when AI API Key is not configured!
+function showNoKeyPromptPopover(sel) {
+  const pop = $('#popover');
+  const p = R.paper;
+  const page = sel.anchor?.page ? `第 ${sel.anchor.page} 页` : '正文';
+  const buildPrompt = mode => {
+    const instruction = mode === 'math'
+      ? '请逐步拆解上述选区中的数学符号定义、推导逻辑与物理/统计含义，并指出隐含假设。'
+      : mode === 'critique'
+        ? '请从审稿人与同领域研究者视角，指出该论断或实验设计的适用边界、潜在局限及可验证追问。'
+        : '请结合上下文用清晰严谨的学术语言解读上述段落的核心机制、与前后文的逻辑关系及关键术语。';
+    return [
+      `【文献】${p.title}${p.authors ? ' (' + p.authors + (p.year ? ', ' + p.year : '') + ')' : ''}`,
+      `【位置】${page}`,
+      `【焦点选区】\n"${sel.quoteClean || sel.quote}"`,
+      sel.context && sel.context !== sel.quote ? `【局部上下文】\n${sel.context}` : '',
+      `【请求】\n${instruction}`,
+    ].filter(Boolean).join('\n\n');
+  };
+
+  let curMode = 'explain';
+  const renderCard = () => {
+    const promptText = buildPrompt(curMode);
+    render(pop, html`
+      <div class="pop-head">
+        <span class="badge badge-accent">✦ AI 学术解读</span>
+        <span class="muted small">本机未配 API Key · 支持一键复制上下文 Prompt</span>
+        <button type="button" class="icon-btn" data-close aria-label="关闭">×</button>
+      </div>
+      <div class="pop-body stack" style="gap:8px">
+        <div class="seg" style="width:fit-content">
+          <button type="button" data-pmode="explain" class="${curMode === 'explain' ? 'active' : ''}">核心机制解读</button>
+          <button type="button" data-pmode="math" class="${curMode === 'math' ? 'active' : ''}">公式推导拆解</button>
+          <button type="button" data-pmode="critique" class="${curMode === 'critique' ? 'active' : ''}">局限与审稿追问</button>
+        </div>
+        <textarea class="ai-fallback-prompt" rows="6" readonly aria-label="带上下文学术 Prompt">${promptText}</textarea>
+      </div>
+      <div class="pop-actions">
+        <button type="button" class="btn btn-sm btn-primary" data-copy-prompt>复制带上下文 Prompt</button>
+        <a class="btn btn-sm btn-ghost" href="#/settings">去设置填入 Key →</a>
+      </div>`);
+    placePopover(sel.bounding);
+    $('[data-close]', pop).onclick = hidePopover;
+    $$('[data-pmode]', pop).forEach(b => b.onclick = () => { curMode = b.dataset.pmode; renderCard(); });
+    $('[data-copy-prompt]', pop).onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(promptText);
+        toast('已复制带上下文学术 Prompt，可直接粘贴到任意大模型对话', { type: 'ok' });
+        hidePopover();
+        clearSelection();
+      } catch {
+        $('textarea', pop)?.select();
+        toast('已选中 Prompt 文本，请按 Ctrl/⌘+C 复制');
+      }
+    };
+  };
+  renderCard();
+}
+
 async function act(action, color = 'yellow') {
-  // Always prefer the live selection: handles dragged on touch screens or keyboard-extended selections
-  // change the selection without another mouseup.
   const live = readSelection();
   if (live) R.sel = live;
   const sel = R.sel;
   if (!sel && action !== 'ask') { toast('先在原文中选中一段文字'); return; }
   const paper = R.paper;
   hideToolbar();
+
+  if (action === 'ai-smart') {
+    if (!paper.demo && !aiReady(store.state.settings)) {
+      showNoKeyPromptPopover(sel);
+      return;
+    }
+    ensureAssistant();
+    R.assistant.runAction('explain', sel);
+    return;
+  }
+  if (action === 'pin-selection') {
+    const created = addNote('comment', sel, '', 'blue');
+    clearSelection();
+    pinNoteCard({ paper, note: created.note });
+    return;
+  }
   if (action === 'translate') return translatePopover(sel);
   if (action === 'explain' || action === 'summarize') { ensureAssistant(); R.assistant.runAction(action, sel); return; }
   if (action === 'ask') { ensureAssistant(); R.assistant.focusAsk(sel); return; }
@@ -785,7 +1139,6 @@ function addNote(type, sel, text, color = 'yellow') {
   return { ...r, note: n };
 }
 
-// ---------- popovers ----------
 function placePopover(rect) {
   const pop = $('#popover');
   pop.hidden = false;
@@ -799,7 +1152,6 @@ function hidePopover() { const pop = $('#popover'); if (pop) { pop.hidden = true
 
 async function translatePopover(sel) {
   const pop = $('#popover');
-  // Single words: offline dictionary first (instant), AI only on request or when the word is unknown.
   if (isSingleWord(sel.quoteClean || sel.quote)) {
     render(pop, html`<div class="pop-head"><span class="badge badge-accent">词典</span><span>查询中…</span><button class="icon-btn" data-close aria-label="关闭">×</button></div>`);
     placePopover(sel.bounding);
@@ -820,7 +1172,7 @@ async function translatePopover(sel) {
         <div class="pop-actions"><button class="btn btn-sm ${added ? '' : 'btn-primary'}" data-vocab ${added ? 'disabled' : ''}>${added ? (autoAdded ? '已自动加入生词本' : '已在生词本') : '加入生词本'}</button><button class="btn btn-sm" data-ai>AI 看语境</button><span style="flex:1"></span><span class="hint">离线词典</span></div>`);
       renderDict(inBook || autoAdded);
       placePopover(sel.bounding);
-      const wire = () => {
+      const wireDict = () => {
         pop.querySelector('[data-close]').onclick = hidePopover;
         pop.querySelector('[data-ai]').onclick = () => aiTranslatePopover(sel);
         const vb = pop.querySelector('[data-vocab]');
@@ -828,10 +1180,10 @@ async function translatePopover(sel) {
           const r = addToVocab(store.state, { term: entry.word, meaning: entry.translation.split('\n')[0], phonetic: entry.phonetic, paperId: R.paper.id, sentence, page: sel.anchor && sel.anchor.page, sourceEventId: ev.id });
           store.save(); R.assistant.refresh();
           toast(r.created ? `「${entry.word}」已加入生词本，明天开始复习` : `「${entry.word}」已在生词本，补充了这条出处`, { type: 'ok' });
-          renderDict(true); wire();
+          renderDict(true); wireDict();
         };
       };
-      wire();
+      wireDict();
       return;
     }
   }
@@ -839,6 +1191,9 @@ async function translatePopover(sel) {
 }
 
 function aiTranslatePopover(sel) {
+  if (!R.paper.demo && !aiReady(store.state.settings)) {
+    return showNoKeyPromptPopover(sel);
+  }
   const pop = $('#popover');
   const short = isShortPhrase(sel.quoteClean || sel.quote);
   render(pop, html`<div class="pop-head"><span class="badge badge-accent">翻译</span><span id="popMeta">准备中…</span><button class="icon-btn" data-close aria-label="关闭">×</button></div><div class="pop-body md streaming-dot" id="popBody"></div><div class="pop-actions"><button class="btn btn-sm" data-english>${short ? '加入生词本' : '存为表达'}</button><button class="btn btn-sm btn-ghost" data-explain>继续解释</button></div>`);
@@ -889,7 +1244,6 @@ function editAnnotation({ note = null, selection = null, rect, initialType = 'co
   if (R.disposeEdit) return;
   hideToolbar();
   const reader = R;
-  // Reuse the note after an unconfirmed save so retry cannot duplicate it.
   let target = note;
   R.disposeEdit = composeNote({
     paperId: R.paper.id, note, selection, rect, initialType,
@@ -928,17 +1282,22 @@ function pasteModal() {
 function setNightMode(on) {
   document.body.dataset.theme = on ? 'dark' : store.state.settings.theme || 'light';
   $('#doc').classList.toggle('pdf-dark-page', on);
-  render($('#nightBtn'), html`${icon(on ? 'sun' : 'moon')}<span>${on ? '白纸' : '夜读'}</span>`);
-  $('#nightBtn').title = on ? '切换为白纸' : 'PDF 夜间反色';
-  $('#nightBtn').setAttribute('aria-pressed', String(on));
+  R?.split?.syncNightMode?.(on);
+  const nb = $('#nightBtn');
+  if (nb) {
+    render(nb, icon(on ? 'sun' : 'moon', 14));
+    nb.title = on ? '切换为白纸' : 'PDF 夜间反色';
+    nb.setAttribute('aria-pressed', String(on));
+  }
 }
 
 function updateBackButton() {
   const back = $('#backBtn'), prev = R.history.at(-1);
+  if (!back) return;
   back.hidden = !prev;
   back.title = prev?.page ? `回到第 ${prev.page} 页` : '返回阅读位置';
   back.setAttribute('aria-label', back.title);
-  render(back, prev ? html`↩ <span>${prev.page ? `第 ${prev.page} 页` : '返回原位'}</span>` : '');
+  render(back, prev ? html`↩ <span>${prev.page ? `P.${String(prev.page).padStart(2, '0')}` : '原位'}</span>` : '');
 }
 
 function navigatePdf(page, { rect = null, yRatio = 0, recordHistory = false } = {}) {
@@ -955,6 +1314,8 @@ function navigatePdf(page, { rect = null, yRatio = 0, recordHistory = false } = 
     pdf.showAnchor({ kind: 'pdf', page, rects: [rect] });
     flashRegion(page, rect);
   } else pdf.goTo(page, yRatio);
+  updatePager(pdf);
+  syncCurrentSectionBadge();
 }
 
 function navigateBack() {
@@ -965,6 +1326,7 @@ function navigateBack() {
     R.pdf.restorePosition(prev.page, prev.fraction);
     $('#doc').scrollLeft = prev.scrollLeft;
     updatePager(R.pdf);
+    syncCurrentSectionBadge();
     R.assistant.updateContext();
   } else $('#doc').scrollTop = prev.scrollTop;
   $$('.region-flash').forEach(el => el.remove());
@@ -973,15 +1335,16 @@ function navigateBack() {
 
 function setPanel(name = '') {
   for (const key of ['outline', 'search']) {
-    $('#' + key + 'Panel').hidden = name !== key;
-    $('#' + key + 'Btn').setAttribute('aria-expanded', String(name === key));
+    const panel = $('#' + key + 'Panel');
+    const btn = $('#' + key + 'Btn');
+    if (panel) panel.hidden = name !== key;
+    if (btn) btn.setAttribute('aria-expanded', String(name === key));
   }
   if (name !== 'search') {
     clearTimeout(R.searchTimer);
     R.search = null;
     R.pdf?.setSearchHits([]);
   }
-  if (name && R.drawerOpen) toggleAssistant(false);
   if (name === 'outline') openOutline();
   if (name === 'search') {
     const input = $('#searchInput');
@@ -989,9 +1352,9 @@ function setPanel(name = '') {
     input.select();
     if (!R.search) queueSearch();
   }
+  applyLayout();
 }
 
-// Outline fallback, references and search share the same ordered lines, independent of canvas lifetime.
 function documentPages() {
   const reader = R;
   if (!reader.pageIndex) reader.pageIndex = (async () => {
@@ -1024,9 +1387,9 @@ async function openOutline() {
     }
     reader.outline = outline;
   }
-  $('#outlineTitle').textContent = reader.outline[0]?.auto ? '智能目录' : '目录';
+  $('#outlineTitle').textContent = reader.outline[0]?.auto ? '智能章节大纲' : '目录大纲';
   if (!reader.outline.length) { items.textContent = '没有书签，也未识别到章节标题。'; return; }
-  render(items, reader.outline.map((entry, i) => html`<button data-entry="${i}" style="padding-left:${8 + entry.level * 14}px" class="${reader.pdf.current === entry.page ? 'current' : ''}"><span>${entry.title}</span><small>${entry.page}</small></button>`));
+  render(items, reader.outline.map((entry, i) => html`<button data-entry="${i}" style="padding-left:${8 + entry.level * 14}px" class="${reader.pdf.current === entry.page ? 'current' : ''}"><span>${entry.title}</span><small>P.${String(entry.page).padStart(2, '0')}</small></button>`));
   items.onclick = e => {
     const b = e.target.closest('[data-entry]');
     if (!b) return;
@@ -1065,7 +1428,6 @@ async function moveSearch(step) {
   navigatePdf(hit.page, hit);
 }
 
-// PDF.js may split brackets, labels and digits across separate spans.
 function referenceAtClick(e) {
   const layer = e.target.closest('.textLayer');
   if (!layer || !e.target.closest('span') || !window.getSelection()?.isCollapsed) return null;
@@ -1109,6 +1471,7 @@ async function previewReference(ref, rect) {
       <div class="pop-body">${entry ? entry.text || entry.snippet : '未找到对应的参考文献、图表或公式。'}</div>
       ${entry ? html`<div class="pop-actions">
         <button class="btn btn-sm btn-primary" data-ref-jump>${bib ? '跳到参考文献页' : `跳到第 ${entry.page} 页（可一键返回）`}</button>
+        ${!bib ? html`<button class="btn btn-sm" data-ref-pin>⚲ 把第 ${entry.page} 页钉为悬浮卡</button>` : ''}
         ${bib ? html`<button class="btn btn-sm" data-ref-ai>AI 简述这篇引用在本文的作用</button>` : ''}
       </div>` : ''}`);
     placePopover(rect);
@@ -1116,6 +1479,13 @@ async function previewReference(ref, rect) {
     if (!entry) return;
     $$('[data-ref]', pop).forEach(b => b.onclick = () => showEntry(entries.find(item => item.num === Number(b.dataset.ref))));
     $('[data-ref-jump]', pop).onclick = () => { hidePopover(); navigatePdf(entry.page, entry); };
+    const pinBtn = $('[data-ref-pin]', pop);
+    if (pinBtn) pinBtn.onclick = async () => {
+      hidePopover();
+      const img = await R.pdf?.renderPageImage(entry.page, { maxWidth: 960, quality: 0.8 });
+      pinWholePage({ paper: R.paper, page: entry.page, imageDataUrl: img || '', sectionLabel: ref.label });
+      refreshFilmstrip();
+    };
     if (bib) $('[data-ref-ai]', pop).onclick = () => {
       hidePopover();
       ensureAssistant();
@@ -1143,11 +1513,16 @@ function jumpTo(anchor, quote) {
     jumpText(anchor, quote);
   }
 }
+
 function flashRegion(page, rect) {
-  const pageEl = document.querySelector(`.pdf-page[data-page="${page}"]`);
+  const pageEl = document.querySelector(`#doc .pdf-page[data-page="${page}"]`);
   if (!pageEl) return;
-  const box = document.createElement('div'); box.className = 'region-box region-flash';
-  box.style.left = (rect.x * 100) + '%'; box.style.top = (rect.y * 100) + '%'; box.style.width = (rect.w * 100) + '%'; box.style.height = (rect.h * 100) + '%';
+  const box = document.createElement('div');
+  box.className = 'region-box region-flash';
+  box.style.left = (rect.x * 100) + '%';
+  box.style.top = (rect.y * 100) + '%';
+  box.style.width = (rect.w * 100) + '%';
+  box.style.height = (rect.h * 100) + '%';
   pageEl.append(box);
   setTimeout(() => box.remove(), 2200);
 }
@@ -1160,57 +1535,161 @@ function jumpText(anchor, quote) {
   R.history.push({ scrollTop: $('#doc').scrollTop });
   updateBackButton();
   block.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  block.style.transition = 'background .3s'; block.style.background = 'var(--accent-soft)';
+  block.style.transition = 'background .3s';
+  block.style.background = 'var(--accent-soft)';
   setTimeout(() => { block.style.background = ''; }, 1200);
 }
 
-// ---------- region capture (figure / formula screenshot) ----------
+// ---------- ④ Region Crop-to-PiP (框选钉图) & AI Screenshot Capture ----------
+function setPipCropMode(on) {
+  if (!R) return;
+  if (on && (R.view !== 'pdf' || !R.pdf)) { toast('框选钉图仅在 PDF 阅读器中可用'); return; }
+  if (on && R.regionMode) setRegionMode(false);
+  R.pipCropMode = !!on;
+  document.body.classList.toggle('pip-crop-mode', R.pipCropMode);
+  const b = $('#pipCropBtn');
+  if (b) {
+    b.setAttribute('aria-pressed', String(R.pipCropMode));
+    b.classList.toggle('active', R.pipCropMode);
+  }
+  const banner = $('#cropModeBanner');
+  if (banner) {
+    banner.hidden = !R.pipCropMode;
+    $('#cropModeText').textContent = '⚲ 框选钉图模式：在任意 PDF 页面拖拽矩形框住图表、表格或公式，即刻生成画中画悬浮钉卡';
+  }
+  if (R.pipCropMode) {
+    clearSelection();
+    hidePopover();
+  } else if (R.regionBox) {
+    R.regionBox.remove();
+    R.regionBox = null;
+  }
+}
+
 function setRegionMode(on) {
   if (!R) return;
   if (on && (R.view !== 'pdf' || !R.pdf)) { toast('截图提问只在 PDF 视图里可用'); return; }
+  if (on && R.pipCropMode) setPipCropMode(false);
   R.regionMode = !!on;
   document.body.classList.toggle('region-mode', R.regionMode);
-  const b = $('#regionBtn'); if (b) { b.setAttribute('aria-pressed', String(R.regionMode)); b.classList.toggle('active', R.regionMode); }
-  if (R.regionMode) { clearSelection(); hidePopover(); toast('在 PDF 上拖一个框，框住图、表或公式'); }
-  else if (R.regionBox) { R.regionBox.remove(); R.regionBox = null; }
+  const b = $('#regionBtn');
+  if (b) {
+    b.setAttribute('aria-pressed', String(R.regionMode));
+    b.classList.toggle('active', R.regionMode);
+  }
+  const banner = $('#cropModeBanner');
+  if (banner) {
+    banner.hidden = !R.regionMode;
+    $('#cropModeText').textContent = '✦ 截图提问模式：在 PDF 上拖框选中图表或公式发送给 AI';
+  }
+  if (R.regionMode) {
+    clearSelection();
+    hidePopover();
+  } else if (R.regionBox) {
+    R.regionBox.remove();
+    R.regionBox = null;
+  }
+}
+
+function detectNearbyCaption(pageNum, rect) {
+  if (!R?.pdf) return '';
+  const p = R.pdf.pages[pageNum - 1];
+  const lines = R.pdf.pageLines(pageNum);
+  if (!p || !lines?.length) return '';
+  const topPt = (rect.y - 0.08) * p.height;
+  const botPt = (rect.y + rect.h + 0.12) * p.height;
+  const re = /\b(Fig(?:ure)?\.?\s*\d+[A-Za-z]?|Table\s+(?:[IVX]+|\d+)|Eq(?:uation)?\.?\s*\(?\d+\)?|Algorithm\s+\d+)/i;
+  for (const l of lines) {
+    if (l.y >= topPt && l.y <= botPt) {
+      const m = re.exec(l.text);
+      if (m) return m[1].replace(/\s+/g, ' ').trim();
+    }
+  }
+  return '';
 }
 
 function regionPointerDown(e) {
-  if (!R || !R.regionMode || e.button !== 0) return;
-  const pageEl = e.target.closest('.pdf-page');
+  if (!R || (!R.regionMode && !R.pipCropMode) || e.button !== 0) return;
+  const pageEl = e.target.closest('#doc .pdf-page');
   if (!pageEl) return;
+  const isPip = R.pipCropMode;
   e.preventDefault();
   const pr = pageEl.getBoundingClientRect();
-  const box = document.createElement('div'); box.className = 'region-box';
+  const box = document.createElement('div');
+  box.className = 'region-box' + (isPip ? ' pip-crop-box' : '');
   pageEl.append(box);
   if (R.regionBox) R.regionBox.remove();
   R.regionBox = box;
   const start = { x: e.clientX - pr.left, y: e.clientY - pr.top };
   const update = ev => {
-    const x = Math.max(0, Math.min(pr.width, ev.clientX - pr.left)), y = Math.max(0, Math.min(pr.height, ev.clientY - pr.top));
-    const l = Math.min(start.x, x), t = Math.min(start.y, y), w = Math.abs(x - start.x), h = Math.abs(y - start.y);
-    box.style.left = l + 'px'; box.style.top = t + 'px'; box.style.width = w + 'px'; box.style.height = h + 'px';
+    const x = Math.max(0, Math.min(pr.width, ev.clientX - pr.left));
+    const y = Math.max(0, Math.min(pr.height, ev.clientY - pr.top));
+    const l = Math.min(start.x, x), t = Math.min(start.y, y);
+    const w = Math.abs(x - start.x), h = Math.abs(y - start.y);
+    box.style.left = l + 'px';
+    box.style.top = t + 'px';
+    box.style.width = w + 'px';
+    box.style.height = h + 'px';
     return { x: l / pr.width, y: t / pr.height, w: w / pr.width, h: h / pr.height, px: { l, t, w, h } };
   };
   update(e);
   const move = ev => update(ev);
   const up = async ev => {
-    document.removeEventListener('pointermove', move); document.removeEventListener('pointerup', up);
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', up);
     const rect = update(ev);
-    if (rect.px.w < 12 || rect.px.h < 12) { box.remove(); R.regionBox = null; return; }
-    setRegionMode(false);
-    R.regionBox = box;
-    await attachRegion(Number(pageEl.dataset.page), rect, box);
+    if (rect.px.w < 12 || rect.px.h < 12) {
+      box.remove();
+      R.regionBox = null;
+      return;
+    }
+    const pageNum = Number(pageEl.dataset.page);
+    if (isPip) {
+      setPipCropMode(false);
+      await captureRegionToPip(pageNum, rect, box);
+    } else {
+      setRegionMode(false);
+      R.regionBox = box;
+      await attachRegion(pageNum, rect, box);
+    }
   };
   document.addEventListener('pointermove', move);
   document.addEventListener('pointerup', up);
 }
 
-// A framed region becomes an attachment in the assistant's ask box; the question is typed there.
+async function captureRegionToPip(page, rect, box) {
+  const normRect = normalizeCropRect(rect);
+  let dataUrl = null;
+  try {
+    await R.pdf.ensurePageLines(page);
+    dataUrl = await R.pdf.renderRegion(page, normRect || rect, { targetWidth: 960 });
+  } catch (err) { console.error(err); }
+  box.remove();
+  if (R) R.regionBox = null;
+  if (!R || !dataUrl) {
+    toast('框选裁切失败，请重试', { type: 'error' });
+    return;
+  }
+  // Compress to compact JPEG/PNG dataURL so localStorage caching stays sleek & fast
+  const compactImg = await makeThumb(dataUrl, 760, 0.86) || dataUrl;
+  const caption = detectNearbyCaption(page, normRect || rect);
+  pinRegionCrop({
+    paper: R.paper,
+    page,
+    rect: normRect || { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
+    imageDataUrl: compactImg,
+    caption,
+  });
+  drawPinnedCropAnchorsOnPage(page);
+  refreshFilmstrip();
+  flashRegion(page, normRect || rect);
+}
+
 async function attachRegion(page, rect, box) {
   let dataUrl = null;
   try { dataUrl = await R.pdf.renderRegion(page, rect); } catch (err) { console.error(err); }
-  box.remove(); if (R) R.regionBox = null;
+  box.remove();
+  if (R) R.regionBox = null;
   if (!R) return;
   if (!dataUrl) { toast('截图失败', { type: 'error' }); return; }
   const thumb = await makeThumb(dataUrl, 360);
@@ -1220,14 +1699,16 @@ async function attachRegion(page, rect, box) {
   flashRegion(page, rect);
 }
 
-function makeThumb(dataUrl, maxW) {
+function makeThumb(dataUrl, maxW, quality = 0.76) {
   return new Promise(resolve => {
     const img = new Image();
     img.onload = () => {
       const scale = Math.min(1, maxW / img.width);
-      const c = document.createElement('canvas'); c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * scale);
+      c.height = Math.round(img.height * scale);
       c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-      resolve(c.toDataURL('image/jpeg', 0.72));
+      resolve(c.toDataURL('image/jpeg', quality));
     };
     img.onerror = () => resolve(null);
     img.src = dataUrl;
@@ -1237,11 +1718,15 @@ function makeThumb(dataUrl, maxW) {
 // ---------- session end ----------
 async function endReading() {
   const paper = R.paper;
-  const choice = await choiceDialog({ title: '结束本次阅读', message: '这次读到哪一步？会记入阅读会话，并决定论文状态。', choices: [
-    { id: 'finished', label: '读完了', desc: '论文标为「已读完」，接着去写复盘' },
-    { id: 'partial', label: '读了一部分', desc: '保持「阅读中」，下次从这里继续' },
-    { id: 'parked', label: '先放着', desc: '标为「搁置」，从首页移到论文库' },
-  ] });
+  const choice = await choiceDialog({
+    title: '结束本次阅读',
+    message: '这次读到哪一步？会记入阅读会话，并自动流转看板阶段。',
+    choices: [
+      { id: 'finished', label: '读完了', desc: '论文流转至「已归档沉淀」，接着去写复盘' },
+      { id: 'partial', label: '读了一部分', desc: '保持在「精读中」，下次从这里继续' },
+      { id: 'parked', label: '先放着', desc: '标为「搁置」，保留在看板中稍后处理' },
+    ],
+  });
   if (!choice) return;
   const s = store.state;
   endSession(s, paper.id, choice);
@@ -1249,13 +1734,13 @@ async function endReading() {
   s.events.push(newEvent({ paperId: paper.id, action: 'session_end', scope: 'paper', response: choice, status: 'done' }));
   savePosition.flush();
   store.save();
-  location.hash = choice === 'finished' ? '#/review/' + paper.id : '#/home';
+  location.hash = choice === 'finished' ? '#/review/' + paper.id : '#/library';
 }
 
 function offerOldPosition(pdf, original) {
   const control = document.createElement('button');
   control.type = 'button';
-  control.className = 'btn btn-sm';
+  control.className = 'island-chip-btn';
   control.dataset.oldPoint = '';
   control.textContent = '旧页定位';
   control.title = '旧页只保存了像素距离。恢复原窗口大小后可重新定位。';
@@ -1264,28 +1749,25 @@ function offerOldPosition(pdf, original) {
     if (R?.pdf !== pdf) return;
     if (pdf.zoom !== original.zoom) pdf.setZoom(original.zoom || 'auto');
     const doc = $('#doc');
-    const estimated = legacyFraction(original,pdf.pages,original.layout || store.state.layout,{
-      width:window.innerWidth,height:window.innerHeight,scrollbar:doc.offsetWidth-doc.clientWidth,
-    },pdf.side);
-    pdf.restorePosition(original.page,estimated);
+    const estimated = legacyFraction(original, pdf.pages, original.layout || store.state.layout, {
+      width: window.innerWidth, height: window.innerHeight, scrollbar: doc.offsetWidth - doc.clientWidth,
+    }, pdf.side);
+    pdf.restorePosition(original.page, estimated);
     $('#pageInput').value = original.page;
     toast('已回到旧版第 ' + original.page + ' 页。页内位置按当前窗口估算，可恢复原窗口大小再试。');
     savePosition();
   };
-  R.off.push(()=>control.remove());
+  R.off.push(() => control.remove());
   if (!Number.isFinite(R.paper.readerPos.fraction)) {
     const tip = '若位置偏移，请恢复原窗口大小后点「旧页定位」。';
     const notice = document.querySelector('#toasts .toast-legacy span');
     if (notice && !notice.textContent.includes(tip)) notice.textContent += tip;
-    else if (!notice) toast(tip, {type:'legacy', sticky:true});
+    else if (!notice) toast(tip, { type: 'legacy', sticky: true });
   }
 }
 
-// ---------- position persistence ----------
 const savePosition = debounce((leaving = false) => {
   if (!R || R.restoring) return;
-  // The store can reconcile a new object while a scroll is pending. Respect
-  // a different checkpoint on reload, but continue tracking ordinary scrolls.
   if (leaving && R.position.page !== R.paper.readerPos?.page) return;
   const doc = $('#doc');
   if (!doc) return;
@@ -1297,8 +1779,7 @@ const savePosition = debounce((leaving = false) => {
     pos.fraction = point.fraction;
     delete pos.scrollTop;
     pos.zoom = R.pdf.zoom;
-  }
-  else pos.textScroll = doc.scrollTop;
+  } else pos.textScroll = doc.scrollTop;
   touchSession(store.state, R.paper.id);
   store.save();
 }, 900);
@@ -1307,26 +1788,82 @@ const savePosition = debounce((leaving = false) => {
 function wire() {
   const { on, dispose } = listeners();
   R.off.push(dispose);
-  on(narrow, 'change', () => { R.drawerOpen = false; applyLayout(); });
+  on(narrow, 'change', () => applyLayout());
   on(window, 'pagehide', () => {
     R?.assistant?.flushPending?.();
     savePosition.flush(true);
   });
-  on(document, 'click', e => {
-    if (!e.target.closest('#readMore summary')) $('#readMore').open = false;
+  on(window, 'v4:toggle-reader-sheet', () => {
+    // Arc Edge Micro-Dock ⌘\ button toggles Outline sheet or Floating Notes/Review sheet with 0 CLS!
+    if (R.view === 'pdf' && R.pdf && $('#outlinePanel').hidden && !R.sheetOpen) {
+      setPanel('outline');
+    } else if (!$('#outlinePanel').hidden) {
+      setPanel();
+      toggleAssistant(true);
+    } else {
+      toggleAssistant(!R.sheetOpen);
+    }
   });
-  $('#drawerShade').onclick = () => toggleAssistant(false);
-  $('#editMeta').onclick = () => $('#rTitle').click();
+  on(document, 'click', e => {
+    const rm = $('#readMore');
+    if (rm && !e.target.closest('#readMore summary') && !e.target.closest('#readMore .menu')) rm.open = false;
+  });
+  $('#drawerShade').onclick = () => { setPanel(); toggleAssistant(false); };
+  $('#cancelCropModeBtn').onclick = () => { setPipCropMode(false); setRegionMode(false); };
+  $('#editMeta').onclick = () => { $('#readMore').open = false; $('#rTitle').click(); };
+  $('#pinReviewBtn').onclick = () => {
+    $('#readMore').open = false;
+    pinReviewCard({ paper: R.paper });
+  };
+  $('#islandCmdBtn').onclick = () => openCommandPalette();
+
+  // Dynamic Island multi-paper quick switcher pills
+  $$('[data-switch-paper]', $('#dynamicIsland')).forEach(btn => {
+    btn.onclick = () => {
+      location.hash = '#/read/' + encodeURIComponent(btn.dataset.switchPaper);
+    };
+  });
+
+  // Filmstrip toggle & filmstrip card clicks / whole-page pins
+  $('#filmstripToggle').onclick = () => toggleFilmstrip();
+  $('#filmstripTrack').onclick = async e => {
+    const pinBtn = e.target.closest('[data-pin-page]');
+    if (pinBtn) {
+      e.stopPropagation();
+      const pageNum = Number(pinBtn.dataset.pinPage);
+      if (!R?.pdf || !Number.isInteger(pageNum)) return;
+      const img = await R.pdf.renderPageImage(pageNum, { maxWidth: 960, quality: 0.82 });
+      pinWholePage({
+        paper: R.paper,
+        page: pageNum,
+        imageDataUrl: img || '',
+        sectionLabel: R.sectionByPage.get(pageNum) || '',
+      });
+      refreshFilmstrip();
+      return;
+    }
+    const card = e.target.closest('[data-film-page]');
+    if (card && R?.pdf) {
+      const pageNum = Number(card.dataset.filmPage);
+      if (Number.isInteger(pageNum)) navigatePdf(pageNum, { recordHistory: true });
+    }
+  };
+  $('#filmstripTrack').onkeydown = e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const card = e.target.closest('[data-film-page]');
+    if (card && !e.target.closest('[data-pin-page]')) {
+      e.preventDefault();
+      navigatePdf(Number(card.dataset.filmPage), { recordHistory: true });
+    }
+  };
+
   const revTabBtn = $('#openReviewTab');
   if (revTabBtn) revTabBtn.onclick = () => {
     $('#readMore').open = false;
     toggleAssistant(true);
     R.assistant.setTab('review');
   };
-  for (const [act, glyph] of [['note', 'note'], ['highlight', 'highlight'], ['question', 'question'], ['copy', 'copy']]) {
-    const button = $('[data-act="' + act + '"]', $('#selToolbar'));
-    if (button && !button.querySelector('svg')) button.insertAdjacentHTML('afterbegin', String(icon(glyph, 14)) + ' ');
-  }
+
   wireSelection(on);
   wireDocument(on);
   wirePanels();
@@ -1336,7 +1873,12 @@ function wire() {
 function wireSelection(on) {
   on(document, 'mouseup', onMouseUp);
   on(document, 'selectionchange', onSelectionChange);
-  on(document, 'mousedown', e => { if (!e.target.closest('#selToolbar')) { /* keep popover unless clicking outside it */ if (!e.target.closest('#popover') && !e.target.closest('dialog')) { const pop = $('#popover'); if (!pop.hidden && !pop.querySelector('textarea')) hidePopover(); } } });
+  on(document, 'mousedown', e => {
+    if (!e.target.closest('#selToolbar') && !e.target.closest('#popover') && !e.target.closest('dialog')) {
+      const pop = $('#popover');
+      if (pop && !pop.hidden && !pop.querySelector('#composer')) hidePopover();
+    }
+  });
   on($('#selToolbar'), 'mousedown', e => e.preventDefault());
   render($('#highlightColors'), colorChoices(null, true));
   on($('#selToolbar'), 'click', e => {
@@ -1354,16 +1896,20 @@ function wireDocument(on) {
       if (sel && sel.bounding.bottom > 0 && sel.bounding.top < innerHeight) showToolbar(sel.bounding);
       else hideToolbar();
     }
-  }, { passive:true });
+  }, { passive: true });
   on($('#doc'), 'click', e => {
     const bar = e.target.closest('[data-tr], [data-src]');
     if (bar) { onTextBarClick(bar); return; }
     const marker = e.target.closest('.pdf-marker');
     if (marker) { e.preventDefault(); markerPopover(marker.dataset.ids.split(','), marker.getBoundingClientRect()); return; }
     const mark = e.target.closest('mark[data-notes]');
-    if (mark) { const ids = mark.dataset.notes.split(','); if (ids.length > 1) markerPopover(ids, mark.getBoundingClientRect()); else { const n = store.state.notes.find(x => x.id === ids[0]); if (n) noteCard(n, mark.getBoundingClientRect()); } return; }
-    if (R.regionMode || !e.target.closest('.pdf-page') || !window.getSelection()?.isCollapsed) return;
-    // Highlights sit under the selectable text layer so dragging through them still works.
+    if (mark) {
+      const ids = mark.dataset.notes.split(',');
+      if (ids.length > 1) markerPopover(ids, mark.getBoundingClientRect());
+      else { const n = store.state.notes.find(x => x.id === ids[0]); if (n) noteCard(n, mark.getBoundingClientRect()); }
+      return;
+    }
+    if (R.regionMode || R.pipCropMode || !e.target.closest('.pdf-page') || !window.getSelection()?.isCollapsed) return;
     const hl = document.elementsFromPoint(e.clientX, e.clientY).find(el => el.matches('.pdf-hl'));
     if (hl) { const n = store.state.notes.find(x => x.id === hl.dataset.note); if (n) noteCard(n, hl.getBoundingClientRect()); return; }
     const ref = referenceAtClick(e);
@@ -1375,12 +1921,16 @@ function wirePanels() {
   $('#rTitle').onclick = () => editPaperModal(R.paper.id, p => {
     const t = $('#rTitle');
     if (!t) return;
-    t.title = p.title + ' · 点击编辑题录信息';
-    render(t, html`<span class="r-title-text">${p.title}</span><small>${PAPER_STATUS[p.status]}${p.demo ? ' · 教学示例' : ''}${p.noAI ? ' · 不发 AI' : ''}</small>`);
+    t.title = `${p.title} · ${PAPER_STATUS[p.status]}（点击编辑题录）`;
+    const span = $('.r-title-text', t);
+    if (span) span.textContent = p.title;
   });
   $('#backBtn').onclick = navigateBack;
   $('#outlineBtn').onclick = () => setPanel($('#outlinePanel').hidden ? 'outline' : '');
-  $('#searchBtn').onclick = () => setPanel($('#searchPanel').hidden ? 'search' : '');
+  $('#searchBtn').onclick = () => {
+    $('#readMore').open = false;
+    setPanel($('#searchPanel').hidden ? 'search' : '');
+  };
   $$('[data-panel-close]').forEach(b => b.onclick = () => setPanel());
   $('#searchInput').oninput = queueSearch;
   $('#searchInput').onkeydown = e => {
@@ -1399,40 +1949,70 @@ function wirePanels() {
 }
 
 function wireLayout(on) {
-  $('#regionBtn').onclick = () => setRegionMode(!R.regionMode);
+  $('#pipCropBtn').onclick = () => setPipCropMode(!R.pipCropMode);
+  $('#splitViewBtn').onclick = async () => {
+    await R.split.toggle();
+    syncSplitLayout();
+  };
+  $('#regionBtn').onclick = () => {
+    $('#readMore').open = false;
+    setRegionMode(!R.regionMode);
+  };
   on($('#doc'), 'pointerdown', regionPointerDown);
   $('#focusBtn').onclick = () => { R.focus = !R.focus; applyLayout(); };
-  $('#assistantRail').onclick = () => toggleAssistant(document.body.classList.contains('assistant-hidden'));
-  const tb = $('#transBtn'); if (tb) { tb.onclick = onTransBtn; $('#transStop').onclick = () => { if (R.tr.running) R.tr.running.abort(); }; $('#transMenu').onclick = onTransMenu; }
-  $('#endBtn').onclick = endReading;
+  $('#assistantRail').onclick = () => toggleAssistant(!R.sheetOpen);
+  const tb = $('#transBtn');
+  if (tb) {
+    tb.onclick = () => { $('#readMore').open = false; onTransBtn(); };
+    $('#transStop').onclick = () => { if (R.tr.running) R.tr.running.abort(); };
+    $('#transMenu').onclick = () => { $('#readMore').open = false; onTransMenu(); };
+  }
+  $('#endBtn').onclick = () => { $('#readMore').open = false; endReading(); };
   bindPaging(() => R.pdf, savePosition);
-  // divider drag
+
   const divider = $('#divider');
   let dragging = false;
   divider.onpointerdown = e => { if (e.button !== 0) return; dragging = true; divider.setPointerCapture(e.pointerId); document.body.classList.add('reader-resizing'); e.preventDefault(); };
-  divider.onpointermove = e => { if (!dragging) return; const box = $('.reader-body').getBoundingClientRect(); store.state.layout.assistantWidth = Math.round(Math.max(320, Math.min(760, box.right - e.clientX))); applyLayout(); };
+  divider.onpointermove = e => { if (!dragging) return; store.state.layout.assistantWidth = Math.round(Math.max(340, Math.min(680, window.innerWidth - e.clientX - 18))); applyLayout(); };
   const stop = () => { if (!dragging) return; dragging = false; document.body.classList.remove('reader-resizing'); store.save(); };
   divider.onpointerup = stop; divider.onpointercancel = stop; divider.onlostpointercapture = stop;
-  divider.onkeydown = e => { if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return; e.preventDefault(); store.state.layout.assistantWidth = Math.max(320, Math.min(760, (store.state.layout.assistantWidth || 440) + (e.key === 'ArrowLeft' ? 20 : -20))); store.save(); applyLayout(); };
 }
 
 function onKey(e) {
-  if (!R || R.disposeEdit || $('#modal').open) return;
-  if (!$('#modal').open && !$('#pdfTools').hidden && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+  if (!R || R.disposeEdit || $('#modal').open || !$('#cmdPalette').hidden) return;
+  // ⌘⇧S / Ctrl+Shift+S -> Toggle Dual-Paper Frameless Split View
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    R.split.toggle().then(() => syncSplitLayout());
+    return;
+  }
+  if (!$('#modal').open && R.view === 'pdf' && (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'f') {
     e.preventDefault();
     setPanel('search');
     return;
   }
   if (e.key === 'Escape' && $('#readMore').open) { $('#readMore').open = false; $('#readMore summary').focus(); return; }
-  if (e.key === 'Escape' && R.drawerOpen && $('#popover').hidden && !$('#modal').open) { toggleAssistant(false); return; }
+  if (e.key === 'Escape' && (R.pipCropMode || R.regionMode)) { setPipCropMode(false); setRegionMode(false); return; }
   if (e.key === 'Escape' && (!$('#searchPanel').hidden || !$('#outlinePanel').hidden)) { setPanel(); return; }
-  if (e.key === 'Escape') { clearSelection(); hidePopover(); hideToolbar(); if (R.regionMode) setRegionMode(false); if (R.regionBox) { R.regionBox.remove(); R.regionBox = null; } if (R.focus) { R.focus = false; applyLayout(); } return; }
+  if (e.key === 'Escape' && !$('#selToolbar').hidden) { clearSelection(); return; }
+  if (e.key === 'Escape' && !$('#popover').hidden) { hidePopover(); return; }
+  if (e.key === 'Escape' && R.focus) { R.focus = false; applyLayout(); return; }
+  if (e.key === 'Escape' && R.sheetOpen) { toggleAssistant(false); return; }
+  if (e.key === 'Escape' && R.filmstripOpen) { toggleFilmstrip(false); return; }
   if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
   if (e.target.closest('input, textarea, select, [contenteditable]') || $('#modal').open) return;
+
   const k = e.key.toLowerCase();
   if (k === '/') { e.preventDefault(); ensureAssistant(); R.assistant.focusAsk(R.sel); return; }
   if (k === 'f') { e.preventDefault(); R.focus = !R.focus; applyLayout(); return; }
-  if (k === 'i') { e.preventDefault(); setRegionMode(!R.regionMode); return; }
+  if (k === 'g' && R.view === 'pdf') { e.preventDefault(); toggleFilmstrip(); return; }
+  if (k === 'p' && !R.sel && R.view === 'pdf') { e.preventDefault(); setPipCropMode(!R.pipCropMode); return; }
+  if (k === 'i' && !R.sel) { e.preventDefault(); setRegionMode(!R.regionMode); return; }
+
   const map = { t: 'translate', e: 'explain', q: 'ask', h: 'highlight', b: 'note', s: 'summarize' };
-  if (map[k]) { if (!R.sel && k !== 'q') return; e.preventDefault(); act(map[k]); }
+  if (map[k]) {
+    if (!R.sel && k !== 'q') return;
+    e.preventDefault();
+    act(map[k]);
+  }
 }

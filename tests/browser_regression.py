@@ -927,6 +927,7 @@ class Browser(unittest.TestCase):
         fresh.evaluate("location.hash='#/read/p'")
         expect(fresh.locator('#pageTotal')).to_have_text('3')
         expect(fresh.locator('.pdf-hl.comment')).to_have_count(1)
+        fresh.locator('#assistantRail').click()
         fresh.locator('[data-tab="notes"]').click()
         expect(fresh.locator('.note-card')).to_have_count(1)
         expect(fresh.locator('.note-card')).to_contain_text(text)
@@ -953,6 +954,7 @@ class Browser(unittest.TestCase):
         expect(p.locator('.pdf-hl.comment')).to_have_count(1)
         p=self.reopen(p)
         p.evaluate("location.hash='#/read/p'")
+        p.locator('#assistantRail').click()
         p.locator('[data-tab="notes"]').click()
         p.locator('[data-edit-note]').click()
         expect(p.locator('#noteText')).to_have_value('initial thought')
@@ -1339,6 +1341,7 @@ class Browser(unittest.TestCase):
         p.reload()
         self.boot(p)
         p.locator('#nightBtn').wait_for()
+        p.locator('#assistantRail').click()
         p.locator('[data-tab="thread"]').click()
         p.locator('[data-retry="old"]').click()
         p.wait_for_function("st.state.events.at(-1).status==='error'")
@@ -1351,6 +1354,7 @@ class Browser(unittest.TestCase):
         p.reload()
         self.boot(p)
         p.locator('#nightBtn').wait_for()
+        p.locator('#assistantRail').click()
         p.locator('[data-tab="thread"]').click()
         p.locator('[data-retry]').first.click()
         p.wait_for_function("st.state.events.at(-1).status==='error'")
@@ -1441,6 +1445,9 @@ class Browser(unittest.TestCase):
         expect(p.locator('#zoomLabel')).not_to_have_text(initial)
         p.locator('#zoomLabel').click()
         expect(p.locator('#zoomLabel')).to_have_text(initial)
+        expect(p.locator('#assistant')).to_be_hidden()
+        p.locator('#assistantRail').click()
+        expect(p.locator('#assistant')).to_be_visible()
         p.locator('#focusBtn').click()
         expect(p.locator('#assistant')).to_be_hidden()
         p.keyboard.press('Escape')
@@ -1516,6 +1523,7 @@ class Browser(unittest.TestCase):
         p.locator('[data-keep]').click()
         expect(p.locator('#noteText')).to_have_value('要保留的草稿')
         p.locator('#composer [data-save]').dblclick()
+        p.locator('#assistantRail').click()
         expect(p.locator('.note-card')).to_have_count(1)
         p.locator('[data-edit-note]').click()
         p.fill('#noteText','放弃这次修改')
@@ -1541,6 +1549,7 @@ class Browser(unittest.TestCase):
         expect(p.locator('[data-open-questions]')).to_be_checked()
         self.assertFalse(p.url.endswith('/questions'))
         p.reload()
+        p.locator('#assistantRail').click()
         expect(p.locator('#noteKinds [data-facet=all]')).to_have_attribute('aria-pressed','true')
 
     def test_position(self):
@@ -1558,6 +1567,369 @@ class Browser(unittest.TestCase):
         p.wait_for_timeout(1300)
         self.assertEqual(p.locator('#pageInput').input_value(),'9')
         self.assertEqual(next(x for x in self.disk()['papers'] if not x['demo'])['readerPos']['page'],9)
+
+    # ---------- V4 Chromeless & PiP Spatial Interaction Regression Suite ----------
+    def test_v4_1_chromeless_zero_cls_and_four_viewports(self):
+        p = self.page
+        self.upload(p, pdf('Chromeless Zero CLS Study', 6))
+        expect(p.locator('.pdf-page[data-page="1"] canvas')).to_be_visible()
+
+        # Verify zero horizontal layout shift (0 CLS) when summoning Outline & Notes floating glass sheets
+        before_box = p.locator('#doc .pdf-page[data-page="1"]').bounding_box()
+        p.locator('#outlineBtn').click()
+        expect(p.locator('#outlinePanel')).to_be_visible()
+        outline_box = p.locator('#doc .pdf-page[data-page="1"]').bounding_box()
+        self.assertAlmostEqual(before_box['x'], outline_box['x'], delta=0.5)
+        self.assertAlmostEqual(before_box['width'], outline_box['width'], delta=0.5)
+
+        p.locator('#assistantRail').click()
+        expect(p.locator('#assistant')).to_be_visible()
+        sheet_box = p.locator('#doc .pdf-page[data-page="1"]').bounding_box()
+        self.assertAlmostEqual(before_box['x'], sheet_box['x'], delta=0.5)
+        self.assertAlmostEqual(before_box['width'], sheet_box['width'], delta=0.5)
+        p.keyboard.press('Escape')
+
+        # Verify 1440 / 1024 / 720 / 390 across both Light and Dark themes have zero horizontal overflow
+        for theme in ('light', 'dark'):
+            p.evaluate("""t => {
+                st.state.settings.theme = t;
+                document.documentElement.dataset.theme = document.body.dataset.theme = t;
+            }""", theme)
+            for width, height in [(1440, 900), (1024, 768), (720, 900), (390, 844)]:
+                p.set_viewport_size({'width': width, 'height': height})
+                for route_hash in [None, '#/library', '#/knowledge']:
+                    if route_hash:
+                        p.evaluate(f"location.hash='{route_hash}'")
+                        p.wait_for_selector('#view > *')
+                    overflow = p.evaluate('document.documentElement.scrollWidth - window.innerWidth')
+                    self.assertLessEqual(overflow, 0, f'Overflow {overflow}px at {width}px {theme} {route_hash}')
+                if width <= 720:
+                    dock_box = p.locator('#sidebar.edge-dock').bounding_box()
+                    self.assertGreater(dock_box['y'], height - 90)
+                    self.assertGreater(dock_box['width'], dock_box['height'])
+                p.evaluate("location.hash='#/read/' + encodeURIComponent(st.state.current.paperId)")
+                p.wait_for_selector('#dynamicIsland')
+
+    def test_v4_2_dynamic_island_filmstrip_scrubber(self):
+        p = self.page
+        self.upload(p, pdf('Dynamic Island Filmstrip', 8))
+        expect(p.locator('#filmstripTray')).to_be_hidden()
+        p.keyboard.press('g')
+        expect(p.locator('#filmstripTray')).to_be_visible()
+        expect(p.locator('#filmstripTrack .filmstrip-card')).to_have_count(8)
+        p.locator('#filmstripTrack [data-film-page="6"]').click()
+        expect(p.locator('#pageInput')).to_have_value('6')
+        expect(p.locator('#filmstripTrack [data-film-page="6"]')).to_have_class(
+            'filmstrip-card is-current')
+
+    def test_v4_3_contextual_selection_popover_and_ai_fallback(self):
+        p = self.page
+        self.upload(p, pdf('Contextual Popover Paper', 4))
+        line = p.locator('.pdf-page[data-page="1"] .textLayer span').filter(
+            has_text='Unique1 line 3 in column 40.')
+        expect(line).to_be_visible()
+        box = line.bounding_box()
+        y = box['y'] + box['height'] / 2
+        p.mouse.move(box['x'] + 2, y)
+        p.mouse.down()
+        p.mouse.move(box['x'] + box['width'] - 2, y, steps=10)
+        p.mouse.up()
+        expect(p.locator('#selToolbar')).to_be_visible()
+
+        # Verify graceful No-Key Academic Prompt fallback on AI button click
+        p.locator('#selToolbar [data-act="ai-smart"]').click()
+        expect(p.locator('#popover [data-copy-prompt]')).to_be_visible()
+        prompt_val = p.locator('#popover textarea.ai-fallback-prompt').input_value()
+        self.assertIn('Contextual Popover Paper', prompt_val)
+        self.assertIn('Unique1 line 3 in column 40.', prompt_val)
+        p.keyboard.press('Escape')
+        expect(p.locator('#popover')).to_be_hidden()
+
+        # Select again and mark as unresolved question
+        p.mouse.move(box['x'] + 2, y)
+        p.mouse.down()
+        p.mouse.move(box['x'] + box['width'] - 2, y, steps=10)
+        p.mouse.up()
+        p.locator('#selToolbar [data-act="question"]').click()
+        p.locator('#noteText').fill('Why does non-Markovian hysteresis appear here?')
+        p.locator('#composer [data-save]').click()
+        expect(p.locator('.pdf-hl.question')).to_have_count(1)
+
+    def test_v4_4_pip_crop_drag_resize_scroll_jump_and_split(self):
+        p = self.page
+        self.upload(p, pdf('PiP Signature Study', 10))
+        p.locator('#pageInput').fill('4')
+        p.locator('#pageInput').press('Enter')
+        expect(p.locator('.pdf-page[data-page="4"] canvas')).to_be_visible()
+
+        # 1. Region Crop-to-PiP on Page 4
+        p.locator('#pipCropBtn').click()
+        expect(p.locator('#cropModeBanner')).to_be_visible()
+        p4_box = p.locator('#doc .pdf-page[data-page="4"]').bounding_box()
+        p.mouse.move(p4_box['x'] + 40, p4_box['y'] + 60)
+        p.mouse.down()
+        p.mouse.move(p4_box['x'] + 280, p4_box['y'] + 210, steps=10)
+        p.mouse.up()
+
+        pip = p.locator('.pip-card.pip-kind-crop')
+        expect(pip).to_be_visible()
+        img_src = pip.locator('img.pip-crop-img').get_attribute('src')
+        self.assertTrue(img_src and img_src.startswith('data:image/'))
+
+        # 2. Drag displacement
+        init_box = pip.bounding_box()
+        head_box = pip.locator('[data-pip-drag]').bounding_box()
+        p.mouse.move(head_box['x'] + 60, head_box['y'] + 12)
+        p.mouse.down()
+        p.mouse.move(head_box['x'] - 180, head_box['y'] + 90, steps=10)
+        p.mouse.up()
+        moved_box = pip.bounding_box()
+        self.assertLess(moved_box['x'], init_box['x'] - 80)
+        self.assertGreater(moved_box['y'], init_box['y'] + 40)
+
+        # 3. Continuous bottom-right resize
+        handle_box = pip.locator('[data-pip-resize]').bounding_box()
+        p.mouse.move(handle_box['x'] + 6, handle_box['y'] + 6)
+        p.mouse.down()
+        p.mouse.move(handle_box['x'] + 76, handle_box['y'] + 56, steps=8)
+        p.mouse.up()
+        resized_box = pip.bounding_box()
+        self.assertGreater(resized_box['width'], moved_box['width'] + 40)
+        self.assertGreater(resized_box['height'], moved_box['height'] + 30)
+
+        # 4. Scroll document far down to Page 9; verify PiP remains stably floating
+        p.locator('#pageInput').fill('9')
+        p.locator('#pageInput').press('Enter')
+        expect(p.locator('#pageInput')).to_have_value('9')
+        after_scroll_box = pip.bounding_box()
+        self.assertAlmostEqual(after_scroll_box['x'], resized_box['x'], delta=1)
+        self.assertAlmostEqual(after_scroll_box['y'], resized_box['y'], delta=1)
+
+        # 5. Click Jump Back to Source Page Anchor -> returns to Page 4 with highlight flash
+        pip.locator('[data-pip-jump]').click()
+        expect(p.locator('#pageInput')).to_have_value('4')
+        expect(p.locator('.region-flash').first).to_be_visible()
+
+        # 6. Dual-paper Split View toggle
+        p.locator('#splitViewBtn').click()
+        expect(p.locator('#splitPane')).to_be_visible()
+        expect(p.locator('#splitDoc .pdf-page canvas').first).to_be_visible()
+        p.locator('#splitCloseBtn').click()
+        expect(p.locator('#splitPane')).to_be_hidden()
+
+    def test_v4_5_kanban_drag_drop_persistence_and_space_inspector(self):
+        p = self.page
+        p.evaluate("""async () => {
+            const { newPaper } = await import('/src/state/schema.js');
+            st.state.papers = [
+                newPaper({ id: 'k-1', title: 'Kanban Drag Paper', authors: 'Chen', year: '2026', status: 'inbox' }),
+                newPaper({ id: 'k-2', title: 'Deep Reading Paper', authors: 'Wang', year: '2026', status: 'reading' }),
+            ];
+            st.save();
+            await st.flush();
+        }""")
+        p.evaluate("location.hash='#/library'")
+        p.wait_for_selector('.kanban-board')
+        expect(p.locator('.kanban-lane[data-stage="inbox"] [data-id="k-1"]')).to_have_count(1)
+
+        # Drag k-1 from Inbox swimlane into Reading swimlane
+        p.locator('.kanban-card[data-id="k-1"]').drag_to(
+            p.locator('.kanban-lane[data-stage="reading"]'))
+        expect(p.locator('.kanban-lane[data-stage="reading"] [data-id="k-1"]')).to_have_count(1)
+        p.evaluate('st.flush()')
+
+        # Reload and confirm IndexedDB & disk durability
+        p.reload()
+        self.boot(p)
+        p.wait_for_selector('.kanban-board')
+        expect(p.locator('.kanban-lane[data-stage="reading"] [data-id="k-1"]')).to_have_count(1)
+        self.assertEqual(
+            next(x['status'] for x in self.disk()['papers'] if x['id'] == 'k-1'),
+            'reading',
+        )
+
+        # Select card and press Space to summon Quick Inspector
+        p.locator('.kanban-card[data-id="k-1"]').click()
+        p.keyboard.press('Space')
+        expect(p.locator('#quickInspector')).to_be_visible()
+        p.locator('#quickInspector [data-qi-rev="summary"]').fill('Verified via Space Inspector')
+        p.wait_for_timeout(120)
+        p.reload()
+        self.boot(p)
+        p.evaluate('st.flush()')
+        self.assertEqual(self.disk()['reviews']['k-1']['human']['summary'], 'Verified via Space Inspector')
+
+    def test_v4_6_cmdk_dual_pane_instant_preview_and_deep_jump(self):
+        p = self.page
+        content = pdf('Cauchy Strain Safety Barrier', 6)
+        self.upload(p, content)
+        pid = p.evaluate('st.state.current.paperId')
+        p.evaluate("""async pid => {
+            const { newNote } = await import('/src/state/schema.js');
+            st.state.notes.push(newNote({
+                id: 'n-cmdk',
+                paperId: pid,
+                type: 'question',
+                quote: 'derive Cauchy surface strain safety barrier at 38.4 FPS',
+                text: 'Can this replace wrist FBG sensor on Page 5?',
+                anchor: { kind: 'pdf', page: 5, rects: [{ x: 0.1, y: 0.3, w: 0.5, h: 0.03 }] },
+            }));
+            st.save();
+            await st.flush();
+            location.hash = '#/library';
+        }""", pid)
+        p.wait_for_selector('.kanban-board')
+
+        # Summon ⌘K, type keyword, arrow down/up to verify live right-pane preview update, press Enter to deep-jump!
+        p.keyboard.press('Control+k')
+        expect(p.locator('#cmdPalette')).to_be_visible()
+        p.fill('#cmdInput', '38.4 FPS')
+        expect(p.locator('#cmdPreview')).to_contain_text('38.4 FPS')
+        expect(p.locator('#cmdPreview mark.cmd-mark').first).to_be_visible()
+        first_preview = p.locator('#cmdPreview').inner_text()
+        p.keyboard.press('ArrowDown')
+        second_preview = p.locator('#cmdPreview').inner_text()
+        self.assertTrue(len(first_preview) > 10 and len(second_preview) > 10)
+        p.keyboard.press('ArrowUp')
+        p.keyboard.press('Enter')
+
+        # Deep-jumped straight to paper Page 5!
+        expect(p.locator('#pageInput')).to_have_value('5')
+
+    def test_v4_7_indexeddb_v4_same_origin_bidirectional_compat(self):
+        """Verify 100% lossless same-origin IndexedDB v4 upgrade & rollback across 5409b7388e3c <-> 88cc8666c3d1 <-> V4."""
+        import tarfile
+        snapshots = {}
+        for rev in ('5409b7388e3c', '88cc8666c3d1'):
+            dest = Path(self.tmp.name) / f'hist_{rev}'
+            if not dest.exists():
+                dest.mkdir(parents=True)
+                raw_tar = subprocess.check_output(['git', 'archive', rev], cwd=APP)
+                with tarfile.open(fileobj=io.BytesIO(raw_tar)) as tf:
+                    tf.extractall(dest, filter='data')
+            snapshots[rev] = dest
+        snapshots['v4'] = APP
+
+        active_root = {'dir': snapshots['5409b7388e3c']}
+        mime_map = {
+            '.html': 'text/html; charset=utf-8',
+            '.js': 'application/javascript; charset=utf-8',
+            '.mjs': 'application/javascript; charset=utf-8',
+            '.css': 'text/css; charset=utf-8',
+            '.json': 'application/json; charset=utf-8',
+            '.pdf': 'application/pdf',
+            '.svg': 'image/svg+xml',
+        }
+
+        class SwitchableStatic(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                rel = self.path.split('?', 1)[0].lstrip('/') or 'index.html'
+                if rel.startswith('api/'):
+                    self.send_error(404)
+                    return
+                f = (active_root['dir'] / rel).resolve()
+                if not str(f).startswith(str(active_root['dir'].resolve())) or not f.is_file():
+                    self.send_error(404)
+                    return
+                data = f.read_bytes()
+                self.send_response(200)
+                self.send_header('Content-Type', mime_map.get(f.suffix.lower(), 'application/octet-stream'))
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), SwitchableStatic)
+        Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        origin = f'http://127.0.0.1:{srv.server_port}/'
+
+        ctx = self.browser.new_context(viewport={'width': 1440, 'height': 900})
+        self.addCleanup(ctx.close)
+        tab = ctx.new_page()
+        pdf_bytes = list(pdf('Bidirectional Compat Manuscript', 5))
+
+        # Step 1: Seed data on historical commit 5409b7388e3c (pure static IndexedDB v4 mode)
+        tab.goto(origin)
+        tab.wait_for_selector('#view > *')
+        tab.evaluate("""async (bytes) => {
+            const { store } = await import('/src/state/store.js');
+            const db = await import('/src/state/db.js');
+            const { sha256Hex } = await import('/src/domain/sha256.js');
+            const { newPaper, newNote, newReview, newKnowledge } = await import('/src/state/schema.js');
+            const u8 = new Uint8Array(bytes);
+            await db.dbPut('compat-p1', new Blob([u8], { type: 'application/pdf' }));
+            store.state.papers = [newPaper({
+                id: 'compat-p1', title: 'Bidirectional Compat Manuscript', authors: 'Zhang et al.',
+                year: '2026', status: 'reading', hasPdf: true, hash: sha256Hex(u8), size: u8.byteLength,
+                readerPos: { page: 3, fraction: 0.4, zoom: 'auto' },
+            })];
+            store.state.notes = [newNote({
+                id: 'compat-n1', paperId: 'compat-p1', type: 'question', quote: 'Unique3 line 2',
+                text: 'Seeded on 5409b7388e3c', anchor: { kind: 'pdf', page: 3, rects: [{ x: .1, y: .2, w: .3, h: .03 }] },
+            })];
+            store.state.reviews['compat-p1'] = newReview('compat-p1');
+            store.state.reviews['compat-p1'].human.summary = 'Summary from 5409b7388e3c';
+            store.state.knowledge = [newKnowledge({ id: 'compat-k1', paperId: 'compat-p1', kind: 'concept', term: 'SE(3) Invariance', meaning: 'Frame invariance' })];
+            const r = store.save();
+            if (r.durable) await r.durable;
+        }""", pdf_bytes)
+
+        # Step 2: Upgrade same origin directly to V4, verify 0 data loss, and add V4 edits + PiP preferences
+        active_root['dir'] = snapshots['v4']
+        tab.reload()
+        tab.wait_for_selector('#view > *')
+        v4_check = tab.evaluate("""async () => {
+            const { store } = await import('/src/state/store.js');
+            const db = await import('/src/state/db.js');
+            const { writeV4Prefs, upsertPipCard } = await import('/src/ui/v4-state.js');
+            const blob = await db.dbGet('compat-p1');
+            writeV4Prefs({ boardMode: 'kanban', filmstripOpen: true });
+            upsertPipCard([], { kind: 'review', paperId: 'compat-p1', title: 'PiP Review' });
+            store.state.reviews['compat-p1'].human.takeaways = 'Added in V4 Chromeless';
+            const r = store.save();
+            if (r.durable) await r.durable;
+            return {
+                papers: store.state.papers.length,
+                pdfSize: blob ? blob.size : 0,
+                notes: store.state.notes.length,
+                summary: store.state.reviews['compat-p1'].human.summary,
+                terms: store.state.knowledge.length,
+            };
+        }""")
+        self.assertEqual(v4_check['papers'], 1)
+        self.assertEqual(v4_check['pdfSize'], len(pdf_bytes))
+        self.assertEqual(v4_check['notes'], 1)
+        self.assertEqual(v4_check['summary'], 'Summary from 5409b7388e3c')
+        self.assertEqual(v4_check['terms'], 1)
+
+        # Step 3: Roll back same origin to 88cc8666c3d1 AND 5409b7388e3c, confirming 100% lossless read & PDF render!
+        for rollback_rev in ('88cc8666c3d1', '5409b7388e3c'):
+            active_root['dir'] = snapshots[rollback_rev]
+            tab.reload()
+            tab.wait_for_selector('#view > *')
+            rb_check = tab.evaluate("""async () => {
+                const { store } = await import('/src/state/store.js');
+                const db = await import('/src/state/db.js');
+                const blob = await db.dbGet('compat-p1');
+                return {
+                    title: store.state.papers[0]?.title,
+                    pdfSize: blob ? blob.size : 0,
+                    noteText: store.state.notes[0]?.text,
+                    summary: store.state.reviews['compat-p1']?.human?.summary,
+                    takeaways: store.state.reviews['compat-p1']?.human?.takeaways,
+                    term: store.state.knowledge[0]?.term,
+                };
+            }""")
+            self.assertEqual(rb_check['title'], 'Bidirectional Compat Manuscript')
+            self.assertEqual(rb_check['pdfSize'], len(pdf_bytes))
+            self.assertEqual(rb_check['noteText'], 'Seeded on 5409b7388e3c')
+            self.assertEqual(rb_check['summary'], 'Summary from 5409b7388e3c')
+            self.assertEqual(rb_check['takeaways'], 'Added in V4 Chromeless')
+            self.assertEqual(rb_check['term'], 'SE(3) Invariance')
 
 
 if __name__=='__main__':

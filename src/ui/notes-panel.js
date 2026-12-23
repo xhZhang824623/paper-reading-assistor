@@ -4,6 +4,7 @@ import { anchorLabel, dehyphenate, highlightColorMeta } from '../domain/anchors.
 import { listeners, facets, queryInput } from './controls.js';
 import { noteResults } from './reading-model.js';
 import { icon } from './icons.js';
+import { pinNoteCard } from './pip-cards.js';
 
 const kinds = { all: '全部', comment: '笔记', question: '疑问', highlight: '高亮' };
 
@@ -16,6 +17,7 @@ function noteItem(n, selected) {
       <i class="hl-swatch ${color.id}" title="${color.label}"></i>
       <strong class="${isQuestion && !n.resolved ? 'text-warn' : ''}">${kinds[n.type]}${isQuestion && n.resolved ? ' · 已解决' : ''}</strong>
       <small>${relTime(n.at)}</small>
+      <button class="icon-btn" data-pin-note="${n.id}" title="钉为画中画悬浮便签" aria-label="钉为悬浮便签">⚲</button>
       <button class="icon-btn" data-edit-note="${n.id}" title="${n.type === 'highlight' ? '补笔记或改颜色' : '编辑批注'}" aria-label="编辑批注">${icon('pen', 14)}</button>
       <button class="btn btn-ghost btn-sm" data-jump-note="${n.id}" title="回到原文">${anchorLabel(n.anchor)} ${icon('forward', 13)}</button>
     </header>
@@ -25,6 +27,7 @@ function noteItem(n, selected) {
     </button>
     <footer>
       <span>批注操作</span>
+      <button class="btn btn-ghost btn-sm" data-pin-note="${n.id}">⚲ 悬浮钉卡</button>
       <button class="btn btn-ghost btn-sm" data-del-note="${n.id}">删除</button>
       ${isQuestion ? html`<button class="btn btn-ghost btn-sm" data-resolve="${n.id}">${n.resolved ? '重新打开' : '标为已解决'}</button>` : ''}
     </footer>
@@ -66,7 +69,7 @@ export function createNotesPanel(body, ctx) {
       html`<div class="blank-slate note-blank">
         <div class="blank-icon">${icon('note', 20)}</div>
         ${items.length ? html`<p>没有匹配当前筛选条件的批注</p><button data-reset-notes class="btn btn-sm">显示全部批注</button>` :
-          html`<div class="notes-guide">在原文划词按 <kbd>H</kbd> 高亮，按 <kbd>B</kbd> 写笔记或提疑问</div>`}
+          html`<div class="notes-guide">在原文划词弹出焦点工具条：一键高亮、写随笔、标待解疑问或钉为悬浮便签</div>`}
       </div>`);
     if (reset) body.scrollTop = 0;
   }
@@ -121,6 +124,10 @@ export function createNotesPanel(body, ctx) {
     if (!card) return;
     const n = notes().find(n => n.id === card.dataset.note);
     if (!n) return;
+    if (d.pinNote) {
+      pinNoteCard({ paper: ctx.paper, note: n });
+      return;
+    }
     if (d.jumpNote || d.locate) { select(card); ctx.onJump(n.anchor, n.quote); }
     if (d.editNote) ctx.onEditNote(n, b.getBoundingClientRect());
     if (d.delNote) {

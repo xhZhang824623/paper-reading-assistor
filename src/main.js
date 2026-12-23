@@ -1,10 +1,12 @@
-// Bootstrap: initialize storage (Dropbox local dir or IndexedDB), apply settings, route between views.
+// Bootstrap: initialize storage (Dropbox local dir or IndexedDB), apply settings, mount V4 PiP & ⌘K Command Hub, route between views.
 import { store } from './state/store.js';
 import { closeStaleSessions } from './domain/session.js';
 import { $, toast } from './ui/dom.js';
-import { initSidebar, updateSidebar, applySidebar, openMobileNav } from './ui/sidebar.js';
+import { initSidebar, updateSidebar, applySidebar, openMobileNav, setSidebarCommandHook } from './ui/sidebar.js';
 import { initImport } from './ui/import.js';
 import { reconcilePendingReviewDrafts, hasUnprotectedReviewDrafts } from './ui/review-draft.js';
+import { initPipLayer, renderPipLayer } from './ui/pip-cards.js';
+import { initCommandPalette, openCommandPalette } from './ui/command-palette.js';
 import * as home from './ui/home.js';
 import * as library from './ui/library.js';
 import * as reader from './ui/reader.js';
@@ -24,11 +26,11 @@ export function applySettings() {
 }
 
 function parseHash() {
-  const h = (location.hash || '#/home').replace(/^#\/?/, '');
+  const h = (location.hash || '#/library').replace(/^#\/?/, '');
   const parts = h.split('/');
   const [name, id, sub, target] = parts;
   return {
-    name: views[name] ? name : 'home',
+    name: views[name] ? name : 'library',
     params: {
       id: id ? decodeURIComponent(id) : null,
       sub: sub ? decodeURIComponent(sub) : null,
@@ -65,7 +67,8 @@ async function route() {
   }
   if (seq !== routeSeq) return;
   updateSidebar(name, params);
-  if (name !== 'read' && name !== 'library') container.scrollTop = 0;
+  renderPipLayer();
+  if (name !== 'read' && name !== 'library' && name !== 'home') container.scrollTop = 0;
 }
 
 async function boot() {
@@ -74,8 +77,27 @@ async function boot() {
     try { await reconcilePendingReviewDrafts(store); } catch (err) { console.error(err); }
   }
   applySettings();
+  setSidebarCommandHook(() => openCommandPalette());
   initSidebar();
   initImport();
+  initPipLayer({
+    onJumpToAnchor: card => reader.jumpActiveReaderToCard(card),
+    onOpenSplit: (paperId, page) => {
+      if (document.body.classList.contains('route-read')) {
+        reader.triggerActiveSplitView(paperId, page);
+      } else {
+        window.__v4PendingSplit = { paperId, page };
+        location.hash = '#/read/' + encodeURIComponent(store.state.current?.paperId || paperId);
+      }
+    },
+    onNotesMutated: () => reader.refreshActiveReaderMarks(),
+    getPdfForPaper: paperId => reader.getActivePdfIfMatches(paperId),
+  });
+  initCommandPalette({
+    onTriggerPipCrop: () => reader.triggerActivePipCropMode(),
+    onTriggerSplit: (paperId, page) => reader.triggerActiveSplitView(paperId, page),
+  });
+
   if (store.lastSaveError) {
     toast(`存储初始化失败（${store.lastSaveError.message}）。请检查数据后刷新，修改前请先导出备份。`, { type: 'error' });
   }

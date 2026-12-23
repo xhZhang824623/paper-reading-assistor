@@ -10,6 +10,7 @@ import { demoPaper } from '../data/demo-paper.js';
 import { dbRecovery } from '../state/db.js';
 import { applySettings } from '../main.js';
 import { clearAllReviewDrafts } from './review-draft.js';
+import { clearAllV4UiState } from './v4-state.js';
 
 let unsub = null;
 let events = null;
@@ -367,6 +368,7 @@ export async function show(container) {
       localStorage.removeItem(KEY_KEYS_V2);
       localStorage.removeItem(KEY_META_V2);
       clearAllReviewDrafts();
+      clearAllV4UiState();
       for (const key of Object.keys(localStorage)) if (key.startsWith(PENDING) || key.startsWith(INBOX)) localStorage.removeItem(key);
     } catch {}
     try { indexedDB.deleteDatabase('paper-reading-files'); } catch {}

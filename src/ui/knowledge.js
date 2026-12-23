@@ -1,10 +1,12 @@
-// Knowledge page (#/knowledge): unified cross-paper research stream (questions, notes, highlights, paper reviews & concepts/vocab) + shared editors.
-import { store } from '../state/store.js';
-import { ACTION_NAMES, PAPER_STATUS, newKnowledge } from '../state/schema.js';
-import { $, $$, html, render, fmtDate, relTime, modal, closeModal, confirmDialog, download, toast, markdownLite } from './dom.js';
+// ⑦ 专题多篇横向对比矩阵（无竖向网格线现代版 + 右侧复盘与批注核验滑出抽屉）与术语概念卡片流融合页（#/knowledge）
+// 100% 保留既有术语概念/生词/学术表达的增删改、间隔复习排期、术语表批量导入与精确锚点回跳能力。
+
+import { store, paperById, reviewFor } from '../state/store.js';
+import { ACTION_NAMES, PAPER_STATUS, CATEGORIES, newKnowledge } from '../state/schema.js';
+import { $, $$, html, render, fmtDate, fmtDateTime, relTime, modal, closeModal, confirmDialog, download, toast, markdownLite, debounce } from './dom.js';
 import { icon } from './icons.js';
-import { queryInput, facets, selectInput, listeners, mobileNavButton, sidebarExpandButton } from './controls.js';
-import { knowledgeStream } from './reading-model.js';
+import { queryInput, facets, selectInput, listeners } from './controls.js';
+import { knowledgeStream, paperJumpHref } from './reading-model.js';
 import { applyRecall, scheduleFirstReview, dueItems } from '../domain/review.js';
 import { knowledgeMarkdown } from '../domain/export.js';
 import { recentLookups, addToVocab } from '../domain/vocab.js';
@@ -13,22 +15,39 @@ import { anchorLabel, dehyphenate, highlightColorMeta } from '../domain/anchors.
 import { renderMath } from './math.js';
 import { renderDiagrams } from './mermaid.js';
 import { renderSvgFigures } from './figures.js';
+import {
+  readV4Prefs,
+  writeV4Prefs,
+  buildSynthesisMatrix,
+  KANBAN_STAGES,
+} from './v4-state.js';
+import { openCommandPalette } from './command-palette.js';
+import { pinReviewCard, pinNoteCard } from './pip-cards.js';
+import {
+  QUOTA_WARNING,
+  stageReviewDraftField,
+  markReviewDraftInFlight,
+  acknowledgeReviewDraft,
+  clearUnprotectedReviewDraft,
+} from './review-draft.js';
 
 const segments = {
-  all: '全部',
-  question: '疑问',
-  comment: '笔记',
-  highlight: '高亮',
-  review: '复盘',
-  term: '术语',
+  all: '全部沉淀',
+  term: '概念与术语',
+  question: '待解疑问',
+  comment: '随笔笔记',
+  highlight: '高亮摘录',
+  review: '复盘卡片',
 };
 
-const filters = { segment: 'all', termKind: '', termStatus: '', q: '' };
+const filters = { segment: 'all', termKind: '', termStatus: '', category: '', stage: '', q: '' };
 let events = null;
+let verifyPaperId = '';
+let verifyFlush = null;
 
 const EMPTY_HINT = {
   all: '跨文献的批注、待解疑问、高亮摘录、论文复盘与概念词条都会自动汇聚到这里。在 PDF 阅读器中划词即可开始沉淀。',
-  question: '暂无疑问记录。阅读论文时选中困惑段落点「提疑问」，或将 AI 解释标记为「仍不理解」，即可在此统一追踪。',
+  question: '暂无疑问记录。阅读论文时选中困惑段落点「? 待解疑问」，即可在此统一追踪。',
   comment: '暂无个人笔记。阅读时选中原文按 B 键即可随手写下批注思考。',
   highlight: '暂无高亮摘录。阅读时选中原文按 H 键或点击四色圆点即可高亮关键句。',
   review: '暂无论文复盘。完成阶段阅读后写下核心总结与研究收获，这里会形成你的文献综述卡片。',
@@ -46,7 +65,16 @@ export function statusBadge(k, due = false) {
   return due ? html`<span class="badge badge-warn">到期复习</span>` : html`<span class="badge ${k.status === 'known' ? 'badge-ok' : ''}">${STATUS_LABELS[k.status] || k.status}</span>`;
 }
 
+function flushVerifyDrawer() {
+  if (verifyFlush) {
+    try { verifyFlush(); } catch {}
+    verifyFlush = null;
+  }
+}
+
 export function destroy() {
+  flushVerifyDrawer();
+  verifyPaperId = '';
   events?.dispose();
   events = null;
 }
@@ -110,11 +138,11 @@ function renderTermCard(item) {
       ${k.kind === 'word' && k.phonetic ? html`<span class="muted small">/${k.phonetic}/</span>` : ''}
       ${statusBadge(k, item.due)}
       <div class="k-card-spacer"></div>
-      ${k.status === 'new' ? html`<button class="btn btn-sm" data-schedule="${k.id}">排入复习</button>`
-        : k.status === 'known' ? '' : html`<button class="btn btn-sm btn-primary" data-recall="${k.id}" data-ok="1">记得</button><button class="btn btn-sm" data-recall="${k.id}" data-ok="0">不记得</button>`}
-      ${ev && ev.response ? html`<button class="btn btn-sm btn-ghost" data-explain="${k.id}">${k.kind === 'concept' ? '查看解释' : '查看出处'}</button>` : ''}
-      <button class="icon-btn" data-edit="${k.id}" title="编辑词条" aria-label="编辑">${icon('pen', 14)}</button>
-      <button class="icon-btn" data-delete="${k.id}" title="删除词条" aria-label="删除">${icon('trash', 14)}</button>
+      ${k.status === 'new' ? html`<button type="button" class="btn btn-sm" data-schedule="${k.id}">排入复习</button>`
+        : k.status === 'known' ? '' : html`<button type="button" class="btn btn-sm btn-primary" data-recall="${k.id}" data-ok="1">记得</button><button type="button" class="btn btn-sm" data-recall="${k.id}" data-ok="0">不记得</button>`}
+      ${ev && ev.response ? html`<button type="button" class="btn btn-sm btn-ghost" data-explain="${k.id}">${k.kind === 'concept' ? '查看解释' : '查看出处'}</button>` : ''}
+      <button type="button" class="icon-btn" data-edit="${k.id}" title="编辑词条" aria-label="编辑">${icon('pen', 14)}</button>
+      <button type="button" class="icon-btn" data-delete="${k.id}" title="删除词条" aria-label="删除">${icon('trash', 14)}</button>
     </header>
     <div class="k-def">${k.meaning || html`<span class="muted">${FIELD_LABELS[k.kind].missing}</span>`}</div>
     ${k.note ? html`<div class="k-note"><span class="k-label">我的理解</span>${k.note}</div>` : ''}
@@ -131,44 +159,301 @@ function renderTermCard(item) {
   </article>`;
 }
 
+function renderMatrixTable(rows, activeId = '') {
+  if (!rows.length) {
+    return html`<div class="blank-slate">
+      <div class="blank-icon">${icon('matrix', 24)}</div>
+      <h2>暂无符合当前筛选条件的对比文献</h2>
+      <p>导入多篇 PDF 文献或清除筛选条件后，这里将以无竖线现代矩阵横向并置对比各篇的核心问题、方法机制与局限空白。</p>
+      <div class="row">
+        <a class="btn btn-primary" href="#/library">前往阅读流看板</a>
+        <button type="button" class="btn" data-k-clear>重置筛选</button>
+      </div>
+    </div>`;
+  }
+
+  return html`<div class="synthesis-matrix" role="region" aria-label="专题多篇横向文献对比矩阵">
+    <div class="matrix-head" aria-hidden="true">
+      <span>文献与阶段</span>
+      <span>核心问题与论断</span>
+      <span>方法机制与收获</span>
+      <span>局限边界与待解疑问</span>
+      <span>页码锚点与核验</span>
+    </div>
+    <div class="matrix-body">
+      ${rows.map(r => {
+        const p = r.paper;
+        const selected = activeId === p.id;
+        return html`<article
+          class="matrix-row ${selected ? 'is-selected' : ''}"
+          tabindex="0"
+          data-matrix-paper="${p.id}">
+          <div class="matrix-col matrix-col-paper">
+            <div class="matrix-eyebrow">
+              <span class="badge ${p.status === 'reviewed' ? 'badge-ok' : ''}">${PAPER_STATUS[p.status]}</span>
+              <span>${[p.venue || (p.category !== '未分类' ? p.category : ''), p.year && !String(p.venue || '').includes(String(p.year)) ? p.year : ''].filter(Boolean).join(' · ')}</span>
+            </div>
+            <h3 class="matrix-paper-title"><a href="#/read/${encodeURIComponent(p.id)}">${p.title}</a></h3>
+            ${p.authors ? html`<div class="matrix-authors truncate">${p.authors}</div>` : ''}
+          </div>
+
+          <div class="matrix-col">
+            ${r.problemSummary
+              ? html`<p class="clamp-3">${r.problemSummary}</p>`
+              : html`<span class="matrix-empty-cell">点击右侧「核验抽屉」填写核心问题…</span>`}
+          </div>
+
+          <div class="matrix-col">
+            ${r.methodTakeaways
+              ? html`<p class="clamp-3">${r.methodTakeaways}</p>`
+              : html`<span class="matrix-empty-cell">待提炼方法机制与借鉴点…</span>`}
+          </div>
+
+          <div class="matrix-col">
+            ${r.gapsLimitations
+              ? html`<p class="clamp-3">${r.gapsLimitations}</p>`
+              : html`<span class="matrix-empty-cell">待补充边界假设或局限…</span>`}
+            ${r.openQuestionCount ? html`<span class="badge badge-warn" style="margin-top:4px">? ${r.openQuestionCount} 处待解疑问</span>` : ''}
+          </div>
+
+          <div class="matrix-col matrix-col-anchors">
+            <div class="matrix-page-pills">
+              ${r.pages.length
+                ? r.pages.map(pg => html`<a class="matrix-page-pill tabular" href="${paperJumpHref(p.id, { page: pg })}" title="直达原文第 ${pg} 页">P.${String(pg).padStart(2, '0')}</a>`)
+                : (p.hasPdf ? html`<a class="matrix-page-pill tabular" href="${paperJumpHref(p.id, { page: p.readerPos?.page || 1 })}">P.${String(p.readerPos?.page || 1).padStart(2, '0')}</a>` : '')}
+            </div>
+            <button type="button" class="btn btn-sm btn-subtle" data-verify-paper="${p.id}">核验抽屉</button>
+          </div>
+        </article>`;
+      })}
+    </div>
+  </div>`;
+}
+
 export function show(container) {
   destroy();
   const mountEvents = events = listeners();
   const s = store.state;
 
-  function draw(preserveFocus = false) {
+  function currentMode() {
+    return readV4Prefs().knowledgeMode;
+  }
+
+  function renderVerifyDrawer(paperId) {
+    const host = $('#matrixVerifyDrawer', container);
+    const p = paperById(paperId);
+    if (!host || !p) return;
+    flushVerifyDrawer();
+    verifyPaperId = paperId;
+    host.hidden = false;
+    $$('.matrix-row', container).forEach(el => el.classList.toggle('is-selected', el.dataset.matrixPaper === paperId));
+
+    const rev = reviewFor(p.id);
+    const notes = s.notes.filter(n => n.paperId === p.id);
+    const terms = s.knowledge.filter(k => k.paperId === p.id);
+
+    render(host, html`<div class="qi-inner">
+      <header class="qi-head">
+        <div>
+          <span class="badge badge-accent">SYNTHESIS VERIFIER · 复盘与批注核验</span>
+          <h3 class="qi-paper-heading">${p.title}</h3>
+        </div>
+        <button type="button" class="icon-btn" data-verify-close aria-label="关闭核验抽屉">×</button>
+      </header>
+      <div class="qi-body">
+        <div class="qi-review-block">
+          <div class="row-between">
+            <strong>对比矩阵字段编辑</strong>
+            <span class="small muted" id="mvAutosave">${rev.draftAt ? '已保存 · ' + fmtDateTime(rev.draftAt) : '输入即同步至矩阵'}</span>
+          </div>
+          <label class="qi-field">
+            <span>核心问题与论断</span>
+            <textarea rows="3" data-mv-rev="summary" placeholder="核心问题、方法与实验证据…">${rev.human.summary || ''}</textarea>
+          </label>
+          <label class="qi-field">
+            <span>方法机制与研究收获</span>
+            <textarea rows="3" data-mv-rev="takeaways" placeholder="关键机制、与我课题的关联…">${rev.human.takeaways || ''}</textarea>
+          </label>
+          <label class="qi-field">
+            <span>局限边界与待解空白</span>
+            <textarea rows="2" data-mv-rev="gaps" placeholder="适用边界、失效条件或待查假设…">${rev.human.gaps || ''}</textarea>
+          </label>
+        </div>
+
+        <div class="qi-evidence-block">
+          <strong>本篇原文批注与疑问 (${notes.length})</strong>
+          ${notes.length ? html`<div class="qi-note-list">
+            ${notes.map(n => html`<div class="qi-note-item ${n.type === 'question' && !n.resolved ? 'is-q' : ''}">
+              <div class="row-between">
+                <a href="${paperJumpHref(p.id, { noteId: n.id })}" class="page-pill">P.${n.anchor?.page || 1} ↗</a>
+                <button type="button" class="btn btn-ghost btn-sm" data-mv-pin-note="${n.id}">⚲ 钉为便签</button>
+              </div>
+              ${n.quote ? html`<blockquote class="small muted">“${n.quote.slice(0, 140)}”</blockquote>` : ''}
+              ${n.text ? html`<p>${n.text}</p>` : ''}
+            </div>`)}
+          </div>` : html`<p class="small muted">暂无原文批注。</p>`}
+        </div>
+
+        ${terms.length ? html`<div class="qi-evidence-block">
+          <strong>关联概念与词条 (${terms.length})</strong>
+          <div class="qi-note-list">
+            ${terms.map(k => html`<div class="qi-note-item">
+              <div class="row-between"><b>${k.term}</b><button type="button" class="btn btn-ghost btn-sm" data-edit="${k.id}">编辑</button></div>
+              <p class="small muted">${k.meaning || ''}</p>
+            </div>`)}
+          </div>
+        </div>` : ''}
+      </div>
+      <footer class="qi-foot">
+        <a class="btn btn-primary btn-sm" href="#/read/${encodeURIComponent(p.id)}">打开原文阅读器 ↗</a>
+        <button type="button" class="btn btn-sm" data-mv-pin-rev="${p.id}">⚲ 弹出悬浮复盘卡</button>
+      </footer>
+    </div>`);
+
+    $('[data-verify-close]', host).onclick = () => {
+      flushVerifyDrawer();
+      verifyPaperId = '';
+      host.hidden = true;
+      host.innerHTML = '';
+      $$('.matrix-row', container).forEach(el => el.classList.remove('is-selected'));
+    };
+    $('[data-mv-pin-rev]', host).onclick = () => {
+      flushVerifyDrawer();
+      pinReviewCard({ paper: p });
+      location.hash = '#/read/' + encodeURIComponent(p.id);
+    };
+    $$('[data-mv-pin-note]', host).forEach(btn => {
+      btn.onclick = () => {
+        const note = s.notes.find(x => x.id === btn.dataset.mvPinNote);
+        if (note) {
+          pinNoteCard({ paper: p, note });
+          location.hash = '#/read/' + encodeURIComponent(p.id);
+        }
+      };
+    });
+
+    const revNodes = $$('[data-mv-rev]', host);
+    const inputs = Object.fromEntries(revNodes.map(n => [n.dataset.mvRev, n]));
+    const shown = Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value]));
+    const committed = { ...shown };
+    const dirty = new Set();
+    const hint = $('#mvAutosave', host);
+    let seq = 0;
+    let latestUnprotectedToken = 0;
+
+    const autosave = debounce(() => {
+      const before = {};
+      const savedFields = {};
+      const cur = reviewFor(p.id);
+      for (const key of dirty) {
+        if (!inputs[key]?.isConnected) continue;
+        const text = inputs[key].value;
+        if (text === shown[key]) continue;
+        before[key] = shown[key];
+        cur.human[key] = shown[key] = savedFields[key] = text;
+      }
+      dirty.clear();
+      if (!Object.keys(before).length) {
+        if (latestUnprotectedToken > 0) {
+          const snap = latestUnprotectedToken;
+          Promise.resolve(store._idbWritePromise).then(() => clearUnprotectedReviewDraft(p.id, snap));
+        }
+        return;
+      }
+      const at = cur.draftAt = new Date().toISOString();
+      const mySeq = ++seq;
+      const tokenSnap = latestUnprotectedToken;
+      markReviewDraftInFlight(p.id, savedFields);
+      const res = store.save({ paperId: p.id, before });
+      draw(true, true);
+      if (res.ok) {
+        res.durable.then(() => {
+          Object.assign(committed, savedFields);
+          acknowledgeReviewDraft(p.id, savedFields, tokenSnap);
+          if (mySeq === seq && hint?.isConnected) hint.textContent = '已同步 · ' + fmtDateTime(at);
+        }).catch(() => {});
+      }
+    }, 550);
+
+    verifyFlush = () => autosave.flush?.();
+
+    for (const [key, node] of Object.entries(inputs)) {
+      node.oninput = () => {
+        seq++;
+        dirty.add(key);
+        const validIds = new Set(s.papers.map(x => x.id));
+        const draftRes = stageReviewDraftField(p.id, key, node.value, committed[key], { validPaperIds: validIds });
+        if (!draftRes.saved) {
+          latestUnprotectedToken = Math.max(latestUnprotectedToken, draftRes.unprotectedToken || 0);
+          if (hint) hint.textContent = QUOTA_WARNING;
+        } else if (hint) {
+          hint.textContent = '同步中…';
+        }
+        autosave();
+      };
+    }
+  }
+
+  function draw(preserveScroll = false, keepDrawer = false) {
     if (events !== mountEvents) return;
+    const mode = currentMode();
     const now = new Date().toISOString();
     const dueIds = new Set(dueItems(s.knowledge, now).map(k => k.id));
     const { list, total } = knowledgeStream(s, { ...filters, dueIds });
+    const matrixRows = buildSynthesisMatrix(s, { q: filters.q, category: filters.category, stage: filters.stage });
     const lookups = recentLookups(s, 20);
     const paperTitle = id => s.papers.find(p => p.id === id)?.title || '已删除的论文';
-    const hasFilter = filters.q || filters.segment !== 'all' || filters.termKind || filters.termStatus;
+    const hasFilter = filters.q || filters.segment !== 'all' || filters.termKind || filters.termStatus || filters.category || filters.stage;
 
-    render($('#kFacets', container), facets(segments, total, filters.segment, '知识类型筛选'));
-    const subWrap = $('#kTermFilters', container);
-    if (subWrap) subWrap.hidden = filters.segment !== 'term';
+    $$('[data-k-mode]', container).forEach(b => b.setAttribute('aria-pressed', String(b.dataset.kMode === mode)));
+    $('#kMatrixToolbar', container).hidden = mode !== 'matrix';
+    $('#kStreamToolbar', container).hidden = mode !== 'stream';
+
     const clearBtn = $('[data-k-clear]', container);
     if (clearBtn) clearBtn.hidden = !hasFilter;
-    $('#kCount', container).textContent = `${list.length} 条记录${dueIds.size ? ` · ${dueIds.size} 到期` : ''}`;
+    $('#kCount', container).textContent = mode === 'matrix'
+      ? `${matrixRows.length} 篇对比 · ${s.knowledge.length} 词条${dueIds.size ? ` · ${dueIds.size} 到期` : ''}`
+      : `${list.length} 条记录${dueIds.size ? ` · ${dueIds.size} 到期` : ''}`;
 
-    render($('#kResults', container), list.length
-      ? html`<div class="k-stream">${list.map(item =>
-        item.streamKind === 'review' ? renderReviewCard(item)
-          : item.streamKind === 'term' ? renderTermCard(item)
-            : renderAnnotationCard(item))}</div>`
-      : html`<div class="blank-slate">
-        <div class="blank-icon">${icon(filters.q ? 'search' : 'layers', 24)}</div>
-        <h2>${filters.q ? '没有匹配的知识或批注记录' : '这里还没有沉淀内容'}</h2>
-        <p>${filters.q ? '尝试换一个关键词，或清除筛选条件查看全部跨文献记录。' : EMPTY_HINT[filters.segment]}</p>
-        ${hasFilter
-          ? html`<button class="btn" data-k-clear>重置筛选条件</button>`
-          : html`<div class="row"><a class="btn btn-primary" href="#/library">前往论文库阅读</a><button class="btn" data-add>${icon('plus', 15)} 手动添加词条</button></div>`}
-      </div>`);
+    if (mode === 'matrix') {
+      const termItems = knowledgeStream(s, { q: filters.q, segment: 'term', dueIds }).list;
+      render($('#kResults', container), html`
+        ${renderMatrixTable(matrixRows, verifyPaperId)}
+        <section class="matrix-terms-section">
+          <div class="section-head">
+            <h2>概念词条与学术表达卡片流 (${termItems.length})</h2>
+            <div class="row" style="gap:8px">
+              <button type="button" class="btn btn-sm" data-k-mode="stream">查看全部跨文献批注流 →</button>
+              <button type="button" class="btn btn-sm btn-primary" data-add>${icon('plus', 13)} 新建词条</button>
+            </div>
+          </div>
+          ${termItems.length
+            ? html`<div class="k-stream k-terms-grid">${termItems.map(renderTermCard)}</div>`
+            : html`<div class="card empty-inline"><span>暂无概念或生词词条。阅读时可一键将选区存入术语库，或点右上角「新建词条」。</span></div>`}
+        </section>
+      `);
+    } else {
+      render($('#kFacets', container), facets(segments, total, filters.segment, '知识类型筛选'));
+      const subWrap = $('#kTermFilters', container);
+      if (subWrap) subWrap.hidden = filters.segment !== 'term';
+      render($('#kResults', container), list.length
+        ? html`<div class="k-stream">${list.map(item =>
+          item.streamKind === 'review' ? renderReviewCard(item)
+            : item.streamKind === 'term' ? renderTermCard(item)
+              : renderAnnotationCard(item))}</div>`
+        : html`<div class="blank-slate">
+          <div class="blank-icon">${icon(filters.q ? 'search' : 'layers', 24)}</div>
+          <h2>${filters.q ? '没有匹配的知识或批注记录' : '这里还没有沉淀内容'}</h2>
+          <p>${filters.q ? '尝试换一个关键词，或清除筛选条件查看全部跨文献记录。' : EMPTY_HINT[filters.segment]}</p>
+          ${hasFilter
+            ? html`<button type="button" class="btn" data-k-clear>重置筛选条件</button>`
+            : html`<div class="row"><a class="btn btn-primary" href="#/library">前往看板阅读</a><button type="button" class="btn" data-add>${icon('plus', 15)} 手动添加词条</button></div>`}
+        </div>`);
+    }
 
     const lookupHost = $('#kLookups', container);
     if (lookupHost) {
-      const showLookups = (filters.segment === 'all' || filters.segment === 'term') && !filters.q && lookups.length > 0;
+      const showLookups = (mode === 'matrix' || filters.segment === 'all' || filters.segment === 'term') && !filters.q && lookups.length > 0;
       lookupHost.hidden = !showLookups;
       if (showLookups) {
         render(lookupHost, html`<section class="section">
@@ -178,55 +463,85 @@ export function show(container) {
               <div class="item-title">${l.term} ${l.count > 1 ? html`<span class="badge badge-warn">查过 ${l.count} 次</span>` : ''}</div>
               <div class="item-meta">${l.meaning ? l.meaning + ' · ' : ''}<a href="#/read/${encodeURIComponent(l.paperId)}">${paperTitle(l.paperId)}</a> · ${fmtDate(l.at)}</div>
             </div>
-            <div class="item-actions"><button class="btn btn-sm" data-add-lookup="${l.term}">${isSingleWordTerm(l.term) ? '加入生词本' : '存为表达'}</button></div>
+            <div class="item-actions"><button type="button" class="btn btn-sm" data-add-lookup="${l.term}">${isSingleWordTerm(l.term) ? '加入生词本' : '存为表达'}</button></div>
           </div>`)}</div>
         </section>`);
       }
     }
-    if (!preserveFocus) container.scrollTop = 0;
+
+    if (!keepDrawer && verifyPaperId && !s.papers.some(p => p.id === verifyPaperId)) {
+      verifyPaperId = '';
+      $('#matrixVerifyDrawer', container).hidden = true;
+    }
+    if (!preserveScroll) container.scrollTop = 0;
   }
 
-  render(container, html`<section class="page knowledge-page">
-    <header class="library-heading">
-      <div class="page-title-group">
-        ${mobileNavButton()}
-        ${sidebarExpandButton()}
-        <h1>知识 <small id="kCount" class="tabular" aria-live="polite"></small></h1>
+  const initMode = currentMode();
+  render(container, html`<section class="page knowledge-page v4-synthesis-workspace">
+    <header class="v4-top-bar">
+      <div class="v4-top-left">
+        <div class="v4-view-pill" role="group" aria-label="对比矩阵与知识流切换">
+          <button type="button" data-k-mode="matrix" aria-pressed="${String(initMode === 'matrix')}">
+            ${icon('matrix', 14)}<span>专题横向对比矩阵</span>
+          </button>
+          <button type="button" data-k-mode="stream" aria-pressed="${String(initMode === 'stream')}">
+            ${icon('layers', 14)}<span>术语与跨篇批注流</span>
+          </button>
+        </div>
+        ${queryInput('kSearch', '搜索论文问题、方法机制、疑问批注或概念词条…', filters.q, '/')}
+        <small id="kCount" class="v4-count-pill tabular" aria-live="polite"></small>
       </div>
-      ${queryInput('kSearch', '搜索跨文献疑问、笔记、原文摘录、复盘或词条', filters.q, '/')}
-      <div class="library-cta">
-        <button class="btn btn-primary" data-add>${icon('plus', 15)} 新建词条</button>
-        <button class="btn" data-export title="导出知识条目 Markdown">导出 MD</button>
+
+      <div class="v4-top-right">
+        <button type="button" class="btn btn-ghost btn-sm" data-k-clear hidden>重置筛选</button>
+        <button type="button" class="btn btn-primary btn-sm" data-add>${icon('plus', 14)}<span>新建词条</span></button>
+        <button type="button" class="btn btn-sm" data-export title="导出知识词条 Markdown">导出 MD</button>
+        <button type="button" class="v4-cmd-pill" data-open-cmd><span>⌘K 全局命令</span></button>
       </div>
     </header>
-    <div class="library-tools">
-      <div id="kFacets"></div>
-      <div class="library-filters">
-        <div id="kTermFilters" class="row" ${filters.segment === 'term' ? '' : 'hidden'}>
-          ${selectInput('kKindSelect', '词条类别', { '': '全部类别', ...KIND_LABELS }, filters.termKind)}
-          ${selectInput('kStatus', '复习状态', { '': '全部状态', due: '到期复习', learning: '学习中', new: '未排期', known: '已掌握' }, filters.termStatus)}
-        </div>
-        <button class="btn btn-ghost btn-sm" data-k-clear hidden>重置筛选</button>
+
+    <div class="v4-sub-bar" id="kMatrixToolbar" ${initMode === 'matrix' ? '' : 'hidden'}>
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        ${selectInput('kMatrixCat', '专题分类', { '': '全部专题分类', ...Object.fromEntries(CATEGORIES.map(c => [c, c])) }, filters.category)}
+        ${selectInput('kMatrixStage', '阅读阶段', { '': '全部阅读阶段', ...Object.fromEntries(KANBAN_STAGES.map(st => [st.id, `${st.code} · ${st.label}`])) }, filters.stage)}
+        <span class="small muted">无竖线对比矩阵：点击任意行或「核验抽屉」即刻滑出原文证据与复盘编辑器</span>
       </div>
     </div>
+
+    <div class="v4-sub-bar" id="kStreamToolbar" ${initMode === 'stream' ? '' : 'hidden'}>
+      <div id="kFacets"></div>
+      <div id="kTermFilters" class="row" ${filters.segment === 'term' ? '' : 'hidden'}>
+        ${selectInput('kKindSelect', '词条类别', { '': '全部类别', ...KIND_LABELS }, filters.termKind)}
+        ${selectInput('kStatus', '复习状态', { '': '全部状态', due: '到期复习', learning: '学习中', new: '未排期', known: '已掌握' }, filters.termStatus)}
+      </div>
+    </div>
+
     <div id="kResults"></div>
     <div id="kLookups" hidden></div>
+    <aside class="quick-inspector-sheet" id="matrixVerifyDrawer" hidden aria-label="文献复盘与批注核验抽屉"></aside>
   </section>`);
 
   draw();
 
   events.on($('#kSearch', container), 'input', e => {
     filters.q = e.target.value;
-    draw(true);
+    draw(true, true);
   });
   events.on(container, 'change', e => {
-    if (e.target.id === 'kKindSelect') { filters.termKind = e.target.value; draw(); }
-    if (e.target.id === 'kStatus') { filters.termStatus = e.target.value; draw(); }
+    if (e.target.id === 'kKindSelect') { filters.termKind = e.target.value; draw(true); }
+    if (e.target.id === 'kStatus') { filters.termStatus = e.target.value; draw(true); }
+    if (e.target.id === 'kMatrixCat') { filters.category = e.target.value; draw(true); }
+    if (e.target.id === 'kMatrixStage') { filters.stage = e.target.value; draw(true); }
   });
   events.on(document, 'keydown', e => {
-    if (e.isComposing || e.ctrlKey || e.altKey || e.metaKey || $('#modal').open) return;
+    if (e.isComposing || e.ctrlKey || e.altKey || e.metaKey || $('#modal').open || !$('#cmdPalette').hidden) return;
     const search = $('#kSearch', container);
     if (!search) return;
+    if (e.key === 'Escape' && verifyPaperId) {
+      e.preventDefault();
+      $('[data-verify-close]', container)?.click();
+      return;
+    }
     if (e.key === '/' && e.target !== search && !e.target.closest('input, textarea, select')) {
       e.preventDefault();
       search.focus();
@@ -238,9 +553,29 @@ export function show(container) {
     }
   });
   events.on(container, 'click', async e => {
+    if (e.target.closest('#matrixVerifyDrawer')) {
+      const editBtn = e.target.closest('[data-edit]');
+      if (editBtn) editKnowledgeModal(editBtn.dataset.edit, () => { if (events === mountEvents) { draw(true, true); renderVerifyDrawer(verifyPaperId); } });
+      return;
+    }
+    const row = e.target.closest('.matrix-row[data-matrix-paper]');
+    if (row && !e.target.closest('a, button')) {
+      renderVerifyDrawer(row.dataset.matrixPaper);
+      return;
+    }
     const b = e.target.closest('button');
     if (!b) return;
     const d = b.dataset;
+    if ('openCmd' in d) { openCommandPalette(); return; }
+    if (d.kMode) {
+      writeV4Prefs({ knowledgeMode: d.kMode });
+      draw(false, true);
+      return;
+    }
+    if (d.verifyPaper) {
+      renderVerifyDrawer(d.verifyPaper);
+      return;
+    }
     if (d.facet) {
       filters.segment = d.facet;
       draw();
@@ -248,25 +583,26 @@ export function show(container) {
       return;
     }
     if ('kClear' in d) {
-      Object.assign(filters, { segment: 'all', termKind: '', termStatus: '', q: '' });
+      Object.assign(filters, { segment: 'all', termKind: '', termStatus: '', category: '', stage: '', q: '' });
       $('#kSearch', container).value = '';
-      if ($('#kKindSelect', container)) $('#kKindSelect', container).value = '';
-      if ($('#kStatus', container)) $('#kStatus', container).value = '';
+      for (const sel of ['#kKindSelect', '#kStatus', '#kMatrixCat', '#kMatrixStage']) {
+        if ($(sel, container)) $(sel, container).value = '';
+      }
       draw();
       return;
     }
-    if ('add' in d) editKnowledgeModal(null, () => { if (events === mountEvents) draw(true); }, { kind: filters.termKind || 'concept' });
+    if ('add' in d) editKnowledgeModal(null, () => { if (events === mountEvents) draw(true, true); }, { kind: filters.termKind || 'concept' });
     if ('export' in d) download(knowledgeMarkdown(s), 'knowledge.md', 'text/markdown');
     if (d.resolveNote) {
       const note = s.notes.find(n => n.id === d.resolveNote);
-      if (note) { note.resolved = !note.resolved; store.save(); draw(true); }
+      if (note) { note.resolved = !note.resolved; store.save(); draw(true, true); }
     }
     if (d.delNote) {
       if (await confirmDialog({ title: '删除这条批注？', message: '对应的 PDF 高亮与文字都会删除。', confirmText: '删除', danger: true })) {
         if (events !== mountEvents) return;
         s.notes = s.notes.filter(n => n.id !== d.delNote);
         store.save();
-        draw(true);
+        draw(true, true);
       }
     }
     if (d.addLookup) {
@@ -276,7 +612,7 @@ export function show(container) {
       const r = addToVocab(s, { term: d.addLookup, meaning: l ? l.meaning : '', paperId: l ? l.paperId : null, sentence: ev?.anchor?.quote || '', page: ev?.anchor?.page || null, sourceEventId: ev ? ev.id : null });
       store.save();
       toast(r.created ? `「${d.addLookup}」已加入生词本` : '已在生词本', { type: 'ok' });
-      draw(true);
+      draw(true, true);
     }
     if (d.explain) {
       const k = s.knowledge.find(x => x.id === d.explain);
@@ -285,25 +621,24 @@ export function show(container) {
     }
     if (d.schedule) {
       const i = s.knowledge.findIndex(k => k.id === d.schedule);
-      if (i > -1) { s.knowledge[i] = scheduleFirstReview(s.knowledge[i]); store.save(); draw(true); }
+      if (i > -1) { s.knowledge[i] = scheduleFirstReview(s.knowledge[i]); store.save(); draw(true, true); }
     }
     if (d.recall) {
       const i = s.knowledge.findIndex(k => k.id === d.recall);
-      if (i > -1) { s.knowledge[i] = applyRecall(s.knowledge[i], d.ok === '1'); store.save(); draw(true); }
+      if (i > -1) { s.knowledge[i] = applyRecall(s.knowledge[i], d.ok === '1'); store.save(); draw(true, true); }
     }
-    if (d.edit) editKnowledgeModal(d.edit, () => { if (events === mountEvents) draw(true); });
+    if (d.edit) editKnowledgeModal(d.edit, () => { if (events === mountEvents) draw(true, true); });
     if (d.delete) {
       if (await confirmDialog({ title: '删除这条知识词条？', message: '删除后无法恢复。', confirmText: '删除', danger: true })) {
         if (events !== mountEvents) return;
         s.knowledge = s.knowledge.filter(k => k.id !== d.delete);
         store.save();
-        draw(true);
+        draw(true, true);
       }
     }
   });
 }
 
-// Read the stored answer a concept came from, without leaving the page.
 export function explanationModal(k, ev) {
   const s = store.state;
   const paper = s.papers.find(p => p.id === ev.paperId);
@@ -318,7 +653,6 @@ export function explanationModal(k, ev) {
   renderMath(dlg); renderSvgFigures(dlg); renderDiagrams(dlg);
 }
 
-// Batch-create concepts from the glossary section of a whole-paper summary.
 export function glossaryModal(ev, onDone) {
   const s = store.state;
   const entries = parseGlossary(ev.response);
